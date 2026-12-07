@@ -1,0 +1,149 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace h3::os {
+
+struct HostMemInfo {
+  std::size_t total_bytes = 0;
+  std::size_t available_bytes = 0;
+  std::size_t commit_available_bytes = 0;
+  std::size_t reclaimable_ws_bytes = 0;
+
+  std::size_t effective_available_bytes() const noexcept {
+    return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : 0;
+  }
+};
+
+class MappedFile {
+ public:
+  MappedFile() noexcept;
+  explicit MappedFile(const std::filesystem::path& path);
+  ~MappedFile();
+  MappedFile(MappedFile&& other) noexcept;
+  MappedFile& operator=(MappedFile&& other) noexcept;
+  MappedFile(const MappedFile&) = delete;
+  MappedFile& operator=(const MappedFile&) = delete;
+
+  const std::byte* data() const noexcept { return data_; }
+  std::size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0; }
+  const std::filesystem::path& path() const noexcept { return path_; }
+  void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
+  std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
+  bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
+  static bool prefers_file_backed_tail() noexcept;
+  bool prefers_cached_read() const noexcept;
+  bool prefers_cached_read_cold() const noexcept;
+  std::size_t direct_align_bytes() const noexcept;
+  void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst, std::size_t aligned_bytes) const;
+  void read_cached(std::size_t offset_bytes, void* dst, std::size_t bytes) const;
+
+ private:
+  struct DirectState;
+  void close() noexcept;
+
+  std::filesystem::path path_;
+  const std::byte* data_ = nullptr;
+  std::size_t size_ = 0;
+#ifdef _WIN32
+  void* file_handle_ = nullptr;
+  void* map_handle_ = nullptr;
+#endif
+  std::unique_ptr<DirectState> direct_;
+};
+
+class Process {
+ public:
+  Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr = false);
+  ~Process();
+  Process(const Process&) = delete;
+  Process& operator=(const Process&) = delete;
+
+  void write_all(const void* data, std::size_t bytes) const;
+  std::vector<std::uint8_t> read_all() const;
+  int finish();
+
+ private:
+  std::string name_;
+#ifdef _WIN32
+  void* process_ = nullptr;
+  void* in_ = nullptr;
+  void* out_ = nullptr;
+#else
+  std::int64_t pid_ = 0;
+  int in_ = -1;
+  int out_ = -1;
+#endif
+};
+
+void* alloc_host(std::size_t bytes);
+void* alloc_host_huge(std::size_t bytes);
+void free_host(void* ptr, std::size_t bytes) noexcept;
+void* reserve_host(std::size_t bytes);
+void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes);
+void decommit_host(void* base, std::size_t offset_bytes, std::size_t bytes) noexcept;
+void release_host(void* ptr, std::size_t bytes) noexcept;
+void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
+std::size_t page_size_bytes() noexcept;
+
+HostMemInfo host_mem_info() noexcept;
+std::size_t host_mem_available_bytes() noexcept;
+std::size_t host_mem_total_bytes() noexcept;
+std::size_t host_pin_limit_bytes() noexcept;
+std::size_t host_pin_headroom_bytes() noexcept;
+void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
+
+std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
+void sync_file(std::FILE* fp, const std::filesystem::path& path);
+void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path, bool accept_existing_on_race = false);
+const char* cuda_driver_library_name() noexcept;
+void* load_library(const char* name) noexcept;
+void* load_symbol(void* lib, const char* name) noexcept;
+
+bool is_tty(int fd) noexcept;
+std::filesystem::path executable_dir();
+std::filesystem::path home_dir();
+std::string env_var(const char* name);
+void set_env(const char* name, const char* value);
+void unset_env(const char* name);
+std::uint64_t process_id() noexcept;
+bool is_process_alive(std::uint64_t pid) noexcept;
+bool is_executable(const std::filesystem::path& path) noexcept;
+
+std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;
+int pclose_cmd(std::FILE* pipe) noexcept;
+
+int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
+
+}
+
+namespace h3 {
+
+struct ByteSource {
+  const std::byte* data = nullptr;
+  std::size_t bytes = 0;
+  const os::MappedFile* file = nullptr;
+  std::size_t offset_bytes = 0;
+
+  const std::byte* ptr() const noexcept {
+    if (data) return data;
+    return (file && offset_bytes <= file->size()) ? file->data() + offset_bytes : nullptr;
+  }
+};
+
+struct HostCopy {
+  void* dst_host = nullptr;
+  ByteSource src;
+};
+
+}

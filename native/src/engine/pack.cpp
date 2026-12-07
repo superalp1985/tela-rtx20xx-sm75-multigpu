@@ -1,0 +1,942 @@
+#include "engine/pack.h"
+
+#include "engine/inpaint.h"
+#include "layout/layout.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace h3::engine {
+namespace {
+
+using layout::Kind;
+using layout::Segment;
+using model::audio_in;
+using model::audio_streams;
+using model::latent_channels;
+using model::patch;
+
+constexpr int k_latent_pixels = 16;
+constexpr std::array<int, 5> k_frames_per_token = {1, 4, 4, 4, 4};
+constexpr double k_frame_rescale = 5.0 / 3.0;
+constexpr std::size_t k_row_floats = std::size_t(latent_channels) * patch * patch;
+
+[[noreturn]] void fail(const std::string& what) { throw std::runtime_error(what); }
+
+using Words = std::array<std::uint32_t, 4>;
+
+Words philox(std::uint64_t index, std::uint32_t stream, std::uint64_t seed) {
+  Words c = {std::uint32_t(index), std::uint32_t(index >> 32), stream, 0};
+  std::uint32_t k0 = std::uint32_t(seed), k1 = std::uint32_t(seed >> 32);
+  for (int round = 0; round < 10; ++round) {
+    const std::uint64_t p0 = std::uint64_t(0xD2511F53u) * c[0], p1 = std::uint64_t(0xCD9E8D57u) * c[2];
+    c = {std::uint32_t(p1 >> 32) ^ c[1] ^ k0, std::uint32_t(p1), std::uint32_t(p0 >> 32) ^ c[3] ^ k1, std::uint32_t(p0)};
+    k0 += 0x9E3779B9u, k1 += 0xBB67AE85u;
+  }
+  return c;
+}
+
+void box_muller(std::uint32_t radius_word, std::uint32_t angle_word, float* out) {
+  const float u = (float(radius_word >> 9) + 0.5f) * 0x1p-23f;
+  const float angle = float(angle_word >> 8) * 0x1p-24f * 2.f * std::numbers::pi_v<float>;
+  const float radius = std::sqrt(-2.f * std::log(u));
+  out[0] = radius * std::cos(angle), out[1] = radius * std::sin(angle);
+}
+
+enum Stream : std::uint32_t { noise_video_stream, noise_audio_stream, cond_video_stream, cond_audio_stream, step_noise_stream };
+
+std::vector<float> normal(std::size_t count, std::uint64_t seed, std::uint32_t stream) {
+  std::vector<float> out(count);
+  for (std::size_t i = 0; i < count; i += 4) {
+    const Words w = philox(i / 4, stream, seed);
+    float z[4];
+    box_muller(w[0], w[1], z), box_muller(w[2], w[3], z + 2);
+    for (std::size_t j = 0; j < 4 && i + j < count; ++j) out[i + j] = z[j];
+  }
+  return out;
+}
+
+struct Frame {
+  int rows = 0, cols = 0;
+  std::vector<double> row_at, col_at;
+};
+
+Frame frame_of(int h, int w) {
+  if (h % patch || w % patch || std::min(h, w) <= 0)
+    fail("pack: a latent of " + std::to_string(h) + "x" + std::to_string(w) + " does not split into 2x2 patches");
+  const double sqrt_area = std::sqrt(double(h) * w);
+  const auto axis = [&](int dim) {
+    const double ratio = dim / sqrt_area;
+    const int n = dim / patch;
+    std::vector<double> at(n);
+    for (int i = 0; i < n; ++i) at[i] = (double(i) * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0;
+    return at;
+  };
+  return {h / patch, w / patch, axis(h), axis(w)};
+}
+
+double frame_span(int k) { return k_frame_rescale * k_frames_per_token[k % 5]; }
+
+double time_span(int frames) {
+  double sum = 0;
+  for (int k = 0; k < frames; ++k) sum += frame_span(k);
+  return sum;
+}
+
+int pixel_frame_start(int latent_t) {
+  int sum = 0;
+  for (int k = 0; k < latent_t; ++k) sum += k_frames_per_token[k % 5];
+  return sum;
+}
+
+int count_kept(std::span<const std::uint8_t> keep) {
+  return int(std::count_if(keep.begin(), keep.end(), [](std::uint8_t v) { return v != 0; }));
+}
+
+struct Sequence {
+  std::vector<Segment> segments;
+  std::vector<double> positions;
+  int rows = 0;
+
+  void add(Kind kind, int n, int t, int h, int w, bool sparse = false) {
+    segments.push_back({rows, rows + n, kind, t, h, w, sparse});
+    rows += n;
+  }
+  void text(int n) {
+    add(Kind::text, n, 0, 0, 0);
+    for (int i = 0; i < n; ++i) positions.insert(positions.end(), {double(i), 0., 0.});
+  }
+  void emit_video_positions(int t, const Frame& f, double cursor, std::span<const std::uint8_t> keep) {
+    double span_sum = 0;
+    std::size_t idx = 0;
+    for (int k = 0; k < t; ++k) {
+      for (int i = 0; i < f.rows; ++i)
+        for (int j = 0; j < f.cols; ++j, ++idx)
+          if (keep.empty() || keep[idx]) positions.insert(positions.end(), {cursor + span_sum, f.row_at[i], f.col_at[j]});
+      span_sum += frame_span(k);
+    }
+  }
+  void video(Kind kind, int t, const Frame& f, double cursor) {
+    add(kind, t * f.rows * f.cols, t, f.rows, f.cols);
+    emit_video_positions(t, f, cursor, {});
+  }
+
+  void video_sparse(Kind kind, int t, const Frame& f, double cursor, std::span<const std::uint8_t> keep, bool reusable_tail = false) {
+    if (keep.empty()) return video(kind, t, f, cursor);
+    if (keep.size() != std::size_t(t) * f.rows * f.cols) fail("pack: sparse keep mask size mismatch");
+    const int kept = count_kept(keep);
+    if (kept <= 0) fail("pack: sparse keep mask keeps 0 tokens");
+
+    add(kind, kept, reusable_tail ? 1 : t, reusable_tail ? t * f.rows : f.rows, f.cols, true);
+    emit_video_positions(t, f, cursor, keep);
+  }
+  void audio(Kind kind, int steps, double cursor, double w_low, double w_high) {
+    add(kind, audio_streams * steps, 0, 0, 0);
+    for (const double w : {w_low, w_high})
+      for (int k = 0; k < steps; ++k) positions.insert(positions.end(), {cursor + double(k), 0., w});
+  }
+};
+
+std::vector<float> patchify(const std::vector<float>& latent, int t, int h, int w) {
+  const int rows_h = h / patch, rows_w = w / patch, width = latent_channels * patch * patch;
+  std::vector<float> rows(std::size_t(t) * rows_h * rows_w * width);
+  for (int c = 0; c < latent_channels; ++c)
+    for (int k = 0; k < t; ++k)
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+          rows[((std::size_t(k) * rows_h + y / patch) * rows_w + x / patch) * width + c * patch * patch + (y % patch) * patch + x % patch] =
+              latent[((std::size_t(c) * t + k) * h + y) * w + x];
+  return rows;
+}
+
+std::vector<float> audio_rows(const std::vector<float>& latent, int steps) {
+  std::vector<float> rows(std::size_t(audio_streams) * steps * audio_in);
+  for (int c = 0; c < audio_in; ++c)
+    for (int s = 0; s < audio_streams; ++s)
+      for (int k = 0; k < steps; ++k) rows[(std::size_t(s) * steps + k) * audio_in + c] = latent[(std::size_t(c) * audio_streams + s) * steps + k];
+  return rows;
+}
+
+void augment(std::span<float> rows, float aug, std::uint64_t seed, std::uint32_t stream) {
+  if (aug >= 1.f) return;
+  const std::vector<float> noise = normal(rows.size(), seed, stream);
+  const float keep = aug, add = float(1.0 - double(aug));
+  for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = keep * rows[i] + add * noise[i];
+}
+
+void append_filtered(std::vector<float>& dst, std::span<const float> rows, std::span<const std::uint8_t> keep) {
+  if (keep.empty()) {
+    dst.insert(dst.end(), rows.begin(), rows.end());
+    return;
+  }
+  for (std::size_t i = 0; i < keep.size(); ++i)
+    if (keep[i]) dst.insert(dst.end(), rows.begin() + i * k_row_floats, rows.begin() + (i + 1) * k_row_floats);
+}
+
+std::vector<float> noise_scaling(float sigma, const std::vector<float>& noise, const std::vector<float>& clean) {
+  std::vector<float> x(noise.size());
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = sigma * noise[i] + (1.f - sigma) * clean[i];
+  return x;
+}
+
+std::span<const Sheet> encoded_sheets(const Encoded& e) {
+  if (!e.sheets.empty()) return std::span<const Sheet>(e.sheets);
+  if (e.sheet.latent.empty() && e.sheet.h == 0 && e.sheet.w == 0) return {};
+  return std::span(&e.sheet, 1);
+}
+
+void set_cfg_fields(model::Request& r, const Encoded& e, float cfg_scale) {
+  if (cfg_scale > 1.0f && !e.prompt_neg.states.empty()) {
+    r.text_uncond = e.prompt_neg.states;
+    r.layout_uncond = build_uncond_layout(r.layout, e.prompt_neg);
+    if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = build_uncond_layout(r.layout_no_kf, e.prompt_neg);
+    r.cfg_scale = cfg_scale;
+  }
+}
+
+void check_knots(const std::vector<float>& knots, std::string_view who) {
+  if (knots.size() < 2) fail(std::string(who) + ": knots needs at least 2 sigmas");
+  for (std::size_t i = 1; i < knots.size(); ++i)
+    if (!(knots[i] < knots[i - 1])) fail(std::string(who) + ": knots must decrease");
+}
+
+struct PcrgGuideMasks {
+  bool active = false;
+  std::vector<std::uint8_t> keep_only, cache_only;
+  int keep_n = 0, cache_n = 0;
+};
+
+PcrgGuideMasks split_pcrg_guide(const Guide& guide, const Frame& frame) {
+  PcrgGuideMasks out;
+  if (guide.cache.empty()) return out;
+  out.active = true;
+  const std::size_t total = std::size_t(guide.t) * frame.rows * frame.cols;
+  if (guide.cache.size() != total || (!guide.keep.empty() && guide.keep.size() != total))
+    fail("pack: PCRG cache/keep mask size mismatch");
+  out.keep_only.assign(total, 0);
+  out.cache_only.assign(total, 0);
+  for (std::size_t i = 0; i < total; ++i) {
+    if (!guide.keep.empty() && !guide.keep[i]) continue;
+    if (guide.cache[i]) out.cache_only[i] = 1, ++out.cache_n;
+    else out.keep_only[i] = 1, ++out.keep_n;
+  }
+  return out;
+}
+
+void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
+  const auto refuse = [](const std::string& what) { fail("pack: " + what); };
+  const std::size_t text_rows = e.prompt.tags.size();
+  if (!text_rows || e.prompt.states.size() != text_rows * model::text_dim)
+    refuse("the prompt needs one 5120-wide state and one tag per text row");
+  const auto grid = [&](const std::string& name, int got_t, int got_h, int got_w, std::size_t floats, int want_t, int want_h, int want_w) {
+    if (got_t != want_t || got_h != want_h || got_w != want_w || floats != std::size_t(latent_channels) * got_t * got_h * got_w)
+      refuse(name + " is " + std::to_string(got_t) + "x" + std::to_string(got_h) + "x" + std::to_string(got_w) + " latents with " +
+             std::to_string(floats) + " values, the inputs need " + std::to_string(want_t) + "x" + std::to_string(want_h) + "x" + std::to_string(want_w));
+  };
+  const std::span<const Sheet> sheets = encoded_sheets(e);
+  if (sheets.size() != g.sheets.size())
+    refuse("got " + std::to_string(sheets.size()) + " encoded sheets, the inputs need " + std::to_string(g.sheets.size()));
+  for (std::size_t i = 0; i < sheets.size(); ++i) {
+    const std::string label = sheets.size() == 1 ? "the sheet" : "sheet " + std::to_string(i + 1);
+    grid(label, 1, sheets[i].h, sheets[i].w, sheets[i].latent.size(), 1, g.sheets[i].height / k_latent_pixels, g.sheets[i].width / k_latent_pixels);
+  }
+  if (g.guide_frames > 0) {
+    grid("the guide", e.guide.t, e.guide.h, e.guide.w, e.guide.latent.size(), latent_frames(g.guide_frames),
+         g.guide_height / k_latent_pixels, g.guide_width / k_latent_pixels);
+  }
+  if (!e.canvas.empty()) {
+    grid("the canvas", e.canvas.t, e.canvas.h, e.canvas.w, e.canvas.latent.size(), g.video_t,
+         g.height / k_latent_pixels, g.width / k_latent_pixels);
+    if (!e.canvas.mask.empty() && e.canvas.mask.size() != e.canvas.latent.size())
+      refuse("the canvas mask size does not match the canvas latent");
+  }
+  for (std::size_t i = 0; i < e.keyframes.size(); ++i) {
+    const Keyframe& kf = e.keyframes[i];
+    if (kf.t <= 0) refuse("keyframe " + std::to_string(i + 1) + " has non-positive temporal length");
+    const int kf_frames = pixel_frame_start(kf.t);
+    if (kf.frame_index < 0 || kf.frame_index + kf_frames > g.frames)
+      refuse("keyframe " + std::to_string(i + 1) + " frame_index " + std::to_string(kf.frame_index) +
+             " is outside the video's " + std::to_string(g.frames) + " frames");
+    grid("keyframe " + std::to_string(i + 1), kf.t, kf.h, kf.w, kf.latent.size(), kf.t,
+         g.height / k_latent_pixels, g.width / k_latent_pixels);
+  }
+  const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : audio_mode;
+  const auto latent_size = [](int steps) { return std::size_t(audio_in) * audio_streams * steps; };
+  if (eff_audio == AudioMode::forced && g.reference_t <= 0 && !g.is_remake)
+    refuse("the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
+  if ((eff_audio == AudioMode::forced || (eff_audio == AudioMode::generate && g.reference_t > 0)) && !g.is_remake &&
+      (e.sound.reference_t != g.reference_t || e.sound.reference.size() != latent_size(e.sound.reference_t)))
+    refuse("the sound's reference has " + std::to_string(e.sound.reference_t) + " audio steps, the inputs need " + std::to_string(g.reference_t));
+  if (eff_audio == AudioMode::forced &&
+      (e.sound.target_t != g.audio_t || e.sound.target.size() != latent_size(e.sound.target_t)))
+    refuse("the sound's target has " + std::to_string(e.sound.target_t) + " audio steps, the target needs " + std::to_string(g.audio_t));
+  for (std::size_t i = 0; i < e.refmods.size(); ++i) {
+    const RefModBlock& rm = e.refmods[i];
+    const std::string label = "refmod " + std::to_string(i + 1);
+    if (rm.kind == refmod::Kind::audio) {
+      if (rm.t < 1 || rm.latent.size() != latent_size(rm.t))
+        refuse(label + " audio has " + std::to_string(rm.t) + " steps and " + std::to_string(rm.latent.size()) + " floats");
+    } else {
+      if (rm.t < 1 || rm.h <= 0 || rm.w <= 0 || rm.h % patch != 0 || rm.w % patch != 0)
+        refuse(label + " visual has invalid shape " + std::to_string(rm.t) + "x" + std::to_string(rm.h) + "x" + std::to_string(rm.w));
+      if (rm.kind == refmod::Kind::image && rm.t != 1) refuse(label + " image must have t == 1");
+      grid(label, rm.t, rm.h, rm.w, rm.latent.size(), rm.t, rm.h, rm.w);
+    }
+  }
+}
+
+struct PackedKeyframe {
+  int frame_index = 0;
+  int t = 1;
+  std::span<const float> rows;
+};
+
+struct PackedRefMod {
+  refmod::Kind kind = refmod::Kind::image;
+  int t = 1, h = 0, w = 0;
+  std::span<const float> rows;
+};
+
+struct SequenceSlice {
+  const std::vector<std::uint8_t>& prompt_tags;
+  std::span<const PackedKeyframe> keyframes;
+  std::span<const Sheet> sheets;
+  const std::vector<std::vector<float>>& sheet_rows;
+  const Frame& target;
+  int video_t = 0;
+  int audio_t = 0;
+  bool has_ref_audio = false;
+  int ref_audio_t = 0;
+  std::span<const float> ref_audio_rows;
+  bool has_guide = false;
+  const Frame& guide;
+  int guide_t = 0;
+  std::span<const float> guide_rows;
+  std::span<const std::uint8_t> guide_keep;
+  bool pcrg_active = false;
+  std::span<const std::uint8_t> pcrg_keep;
+  std::span<const std::uint8_t> pcrg_cache;
+  std::span<const PackedRefMod> refmods;
+  double rope_shift = 0.0;
+  bool is_remake = false;
+};
+
+struct PackedSequence {
+  layout::Layout layout;
+  std::vector<float> cond_video;
+  std::vector<float> cond_audio;
+};
+
+double refmod_time_span(const PackedRefMod& rm) {
+  if (rm.kind == refmod::Kind::image) return 1.0;
+  if (rm.kind == refmod::Kind::video) return time_span(rm.t);
+  return double(rm.t);
+}
+
+PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
+  const int text_rows = int(s.prompt_tags.size());
+  Sequence seq;
+  seq.text(text_rows);
+  const double guide_span = s.has_guide ? time_span(s.guide_t) : 0.0;
+  const double sheets_cursor = double(text_rows) + (s.is_remake ? guide_span : 0.0);
+  const double ref_cursor = s.is_remake ? double(text_rows) : (double(text_rows) + double(s.sheets.size()) + s.rope_shift);
+  const double refmod_cursor =
+      s.is_remake ? (sheets_cursor + double(s.sheets.size()) + s.rope_shift)
+                  : (ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, guide_span));
+  double refmod_span = 0.0;
+  for (const PackedRefMod& rm : s.refmods) refmod_span += refmod_time_span(rm);
+  const double target_cursor = refmod_cursor + refmod_span;
+  const bool pcrg_on = !s.is_remake && s.has_guide && s.pcrg_active;
+  const bool has_pcrg_keep = pcrg_on && count_kept(s.pcrg_keep) > 0;
+  const bool has_pcrg_cache = pcrg_on && count_kept(s.pcrg_cache) > 0;
+  const std::span<const std::uint8_t> guide_tail =
+      !s.has_guide ? std::span<const std::uint8_t>{}
+                   : (pcrg_on ? (has_pcrg_cache ? s.pcrg_cache : std::span<const std::uint8_t>{}) : s.guide_keep);
+  const bool emit_guide_tail = s.has_guide && (!pcrg_on || has_pcrg_cache);
+
+  for (const PackedKeyframe& kf : s.keyframes)
+    seq.video(Kind::cond, kf.t, s.target, target_cursor + k_frame_rescale * double(kf.frame_index));
+  if (has_pcrg_keep) seq.video_sparse(Kind::cond, s.guide_t, s.guide, ref_cursor, s.pcrg_keep, false);
+  auto emit_sheets = [&] {
+    double c = sheets_cursor;
+    for (const Sheet& sh : s.sheets) {
+      seq.video_sparse(Kind::ref_img, 1, frame_of(sh.h, sh.w), c, sh.keep);
+      c += 1.0;
+    }
+  };
+  auto emit_guide = [&] {
+    if (emit_guide_tail) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, pcrg_on);
+  };
+  if (s.is_remake) {
+    emit_guide();
+    emit_sheets();
+  } else {
+    emit_sheets();
+    if (s.has_ref_audio && s.ref_audio_t > 0) {
+      const Frame& audio_ref_frame = s.has_guide ? s.guide : s.target;
+      seq.audio(Kind::ref_audio, s.ref_audio_t, ref_cursor, audio_ref_frame.col_at.front(), audio_ref_frame.col_at.back());
+    }
+    emit_guide();
+  }
+  double rm_cursor = refmod_cursor;
+  for (const PackedRefMod& rm : s.refmods) {
+    if (rm.kind == refmod::Kind::audio) {
+      seq.audio(Kind::ref_audio, rm.t, rm_cursor, s.target.col_at.front(), s.target.col_at.back());
+    } else {
+      seq.video(Kind::ref_img, rm.t, frame_of(rm.h, rm.w), rm_cursor);
+    }
+    rm_cursor += refmod_time_span(rm);
+  }
+  if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
+  seq.video(Kind::video, s.video_t, s.target, target_cursor);
+
+  PackedSequence out{layout::regroup(seq.segments, seq.positions, s.prompt_tags), {}, {}};
+  if (!build_cond) return out;
+  for (const PackedKeyframe& kf : s.keyframes)
+    out.cond_video.insert(out.cond_video.end(), kf.rows.begin(), kf.rows.end());
+  if (has_pcrg_keep) append_filtered(out.cond_video, s.guide_rows, s.pcrg_keep);
+  if (s.is_remake && emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
+  for (std::size_t si = 0; si < s.sheets.size(); ++si) append_filtered(out.cond_video, s.sheet_rows[si], s.sheets[si].keep);
+  if (!s.is_remake && emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
+  if (!s.is_remake && s.has_ref_audio && s.ref_audio_t > 0)
+    out.cond_audio.insert(out.cond_audio.end(), s.ref_audio_rows.begin(), s.ref_audio_rows.end());
+  for (const PackedRefMod& rm : s.refmods) {
+    if (rm.kind == refmod::Kind::audio)
+      out.cond_audio.insert(out.cond_audio.end(), rm.rows.begin(), rm.rows.end());
+    else
+      out.cond_video.insert(out.cond_video.end(), rm.rows.begin(), rm.rows.end());
+  }
+  return out;
+}
+
+std::vector<std::vector<float>> build_refmod_rows(std::span<const RefModBlock> refmods, float visual_aug,
+                                                  float audio_aug, std::uint64_t seed) {
+  std::vector<std::vector<float>> out;
+  out.reserve(refmods.size());
+  for (const RefModBlock& rm : refmods) {
+    if (rm.kind == refmod::Kind::audio) {
+      std::vector<float> rows = audio_rows(rm.latent, rm.t);
+      augment(rows, audio_aug, seed, cond_audio_stream);
+      out.push_back(std::move(rows));
+    } else {
+      std::vector<float> rows = patchify(rm.latent, rm.t, rm.h, rm.w);
+      augment(rows, visual_aug, seed, cond_video_stream);
+      out.push_back(std::move(rows));
+    }
+  }
+  return out;
+}
+
+std::vector<PackedRefMod> pack_refmod_views(std::span<const RefModBlock> refmods,
+                                            const std::vector<std::vector<float>>& rows) {
+  std::vector<PackedRefMod> views;
+  views.reserve(refmods.size());
+  for (std::size_t i = 0; i < refmods.size(); ++i)
+    views.push_back({refmods[i].kind, refmods[i].t, refmods[i].h, refmods[i].w, rows[i]});
+  return views;
+}
+
+template <class Item>
+std::vector<std::vector<float>> build_cond_rows(std::span<const Item> items, float visual_aug, std::uint64_t seed) {
+  std::vector<std::vector<float>> out;
+  out.reserve(items.size());
+  for (const Item& item : items) {
+    int t = 1;
+    if constexpr (requires { item.t; }) t = item.t;
+    std::vector<float> rows = patchify(item.latent, t, item.h, item.w);
+    augment(rows, visual_aug, seed, cond_video_stream);
+    out.push_back(std::move(rows));
+  }
+  return out;
+}
+
+h3_inputs inputs_with_keyframe_canvas(const h3_inputs& inputs, const Encoded& e) {
+  h3_inputs out = inputs;
+  if (out.width == 0 && out.height == 0 && !e.keyframes.empty()) {
+    out.width = e.keyframes.front().w * k_latent_pixels;
+    out.height = e.keyframes.front().h * k_latent_pixels;
+  }
+  return out;
+}
+
+void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, AudioMode eff_audio,
+                        const h3_inputs& inputs, const PackSettings& settings, bool allow_cfg) {
+  const std::uint64_t seed = inputs.seed;
+  r.text = e.prompt.states;
+  r.visual_aug = settings.visual_aug, r.audio_aug = settings.audio_aug;
+  r.video_t = g.video_t, r.video_h = g.height / k_latent_pixels, r.video_w = g.width / k_latent_pixels, r.audio_t = g.audio_t;
+  const std::size_t video_floats = std::size_t(latent_channels) * r.video_t * r.video_h * r.video_w;
+  const std::size_t audio_floats = std::size_t(audio_in) * audio_streams * r.audio_t;
+  r.shift_video = settings.shift_video, r.shift_audio = settings.shift_audio;
+  r.audio_scale = settings.shift_video / settings.shift_audio;
+
+  r.noise_video = normal(video_floats, seed, noise_video_stream);
+  if (!e.canvas.empty()) {
+    r.clean_video = e.canvas.latent;
+    if (!e.canvas.mask.empty()) r.mask_video = e.canvas.mask;
+  } else {
+    r.clean_video.assign(video_floats, 0.f);
+  }
+  if (audio_floats > 0) {
+    r.noise_audio = normal(audio_floats, seed, noise_audio_stream);
+    if (eff_audio == AudioMode::forced) {
+      r.clean_audio = e.sound.target;
+      for (float& value : r.clean_audio) value *= r.audio_scale;
+      r.mask_audio.assign(audio_floats, 0.f);
+    } else {
+      r.clean_audio.assign(audio_floats, 0.f);
+      r.mask_audio.clear();
+    }
+  }
+  r.sigmas = (settings.denoise < 1.f - 1e-6f)
+                 ? inpaint::denoise_sigmas(settings.knots, settings.denoise, settings.shift_video)
+                 : settings.knots;
+  r.diff_diffusion = !r.mask_video.empty() &&
+                     (settings.diff_diffusion == DiffDiffusion::on ||
+                      (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
+  r.video = noise_scaling(r.sigmas.front(), r.noise_video, r.clean_video);
+  if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
+
+  r.sampler = settings.sampler;
+  const int noises = model::noise_count(settings.sampler, int(r.sigmas.size()) - 1);
+  for (int i = 0; i < noises; ++i) {
+    r.step_noise_video.push_back(normal(video_floats, seed, step_noise_stream + 2 * i));
+    if (audio_floats > 0) r.step_noise_audio.push_back(normal(audio_floats, seed, step_noise_stream + 2 * i + 1));
+    else r.step_noise_audio.emplace_back();
+  }
+  if (allow_cfg) set_cfg_fields(r, e, inputs.cfg_scale);
+}
+
+}
+
+model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings) {
+  const h3_inputs eff_inputs = inputs_with_keyframe_canvas(inputs, e);
+  const Geometry g = geometry(eff_inputs, settings);
+  check_pieces(e, g, settings.audio_mode);
+  check_knots(settings.knots, "pack");
+
+  const std::span<const Sheet> sheets = encoded_sheets(e);
+  const Frame target = frame_of(g.height / k_latent_pixels, g.width / k_latent_pixels);
+  const bool has_guide = g.guide_frames > 0;
+  const Frame guide = has_guide ? frame_of(e.guide.h, e.guide.w) : Frame{};
+  const PcrgGuideMasks pcrg = has_guide ? split_pcrg_guide(e.guide, guide) : PcrgGuideMasks{};
+  const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : settings.audio_mode;
+  const bool has_ref_audio = eff_audio != AudioMode::none && g.reference_t > 0;
+  const std::uint64_t seed = inputs.seed;
+
+  std::vector<float> guide_rows;
+  if (has_guide) {
+    guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
+    augment(guide_rows, settings.visual_aug, seed, cond_video_stream);
+  }
+  const std::vector<std::vector<float>> sheet_rows = build_cond_rows<Sheet>(sheets, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> kf_rows = build_cond_rows<Keyframe>(e.keyframes, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> rm_rows = build_refmod_rows(e.refmods, settings.visual_aug, settings.audio_aug, seed);
+  const std::vector<PackedRefMod> packed_rms = pack_refmod_views(e.refmods, rm_rows);
+  std::vector<float> ref_audio_rows;
+  if (has_ref_audio) {
+    ref_audio_rows = audio_rows(e.sound.reference, e.sound.reference_t);
+    augment(ref_audio_rows, settings.audio_aug, seed, cond_audio_stream);
+  }
+  std::vector<PackedKeyframe> packed_kfs;
+  packed_kfs.reserve(e.keyframes.size());
+  for (std::size_t i = 0; i < e.keyframes.size(); ++i)
+    packed_kfs.push_back({e.keyframes[i].frame_index, e.keyframes[i].t, kf_rows[i]});
+
+  const SequenceSlice base_slice{
+      .prompt_tags = e.prompt.tags,
+      .keyframes = packed_kfs,
+      .sheets = sheets,
+      .sheet_rows = sheet_rows,
+      .target = target,
+      .video_t = g.video_t,
+      .audio_t = g.audio_t,
+      .has_ref_audio = has_ref_audio,
+      .ref_audio_t = g.reference_t,
+      .ref_audio_rows = ref_audio_rows,
+      .has_guide = has_guide,
+      .guide = guide,
+      .guide_t = e.guide.t,
+      .guide_rows = guide_rows,
+      .guide_keep = e.guide.keep,
+      .pcrg_active = pcrg.active,
+      .pcrg_keep = pcrg.keep_only,
+      .pcrg_cache = pcrg.cache_only,
+      .refmods = packed_rms,
+      .rope_shift = 0.0,
+      .is_remake = g.is_remake,
+  };
+  PackedSequence packed = build_sequence(base_slice);
+
+  model::Request r;
+  r.layout = std::move(packed.layout);
+  r.cond_video = std::move(packed.cond_video);
+  r.cond_audio = std::move(packed.cond_audio);
+  if (!packed_kfs.empty() && settings.keyframe_until > 0.f) {
+    SequenceSlice no_kf_slice = base_slice;
+    no_kf_slice.keyframes = {};
+    r.layout_no_kf = build_sequence(no_kf_slice, false).layout;
+    r.keyframe_until = settings.keyframe_until;
+    r.cond_video_no_kf_rows = r.layout.rows - r.layout_no_kf.rows;
+  }
+  init_request_noise(r, e, g, eff_audio, inputs, settings,  true);
+  return r;
+}
+
+int snap_window_tokens(int frames) {
+  const int j = std::max(2, (frames - 5 + 8) / 17);
+  return 5 * j + 2;
+}
+
+int window_pixel_frames(int latent_t) {
+  if (latent_t <= 2) return 5;
+  return (latent_t - 2) / 5 * 17 + 5;
+}
+
+int window_audio_ticks(int latent_t) {
+  return int(std::nearbyint(double(window_pixel_frames(latent_t)) * k_frame_rescale));
+}
+
+std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {
+  std::vector<float> w(std::max(0, len), 1.f);
+  if (len <= 1) return w;
+  const float mid = 0.5f * float(len + 1);
+  for (int j = 0; j < len; ++j) {
+    const float left = is_first ? mid : float(j + 1);
+    const float right = is_last ? mid : float(len - j);
+    w[j] = std::min({left, right, mid}) / mid;
+  }
+  return w;
+}
+
+namespace {
+
+std::size_t estimate_single_pass_bytes(int total_video_t, int total_audio_t, int total_ref_audio_t,
+                                       int video_h, int video_w) {
+  const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
+  const std::size_t video_tokens = std::size_t(total_video_t) * patches;
+  const std::size_t guide_tokens = total_ref_audio_t > 0 ? video_tokens : 0;
+  const std::size_t audio_tokens = std::size_t(audio_streams) * std::size_t(total_audio_t + total_ref_audio_t);
+  constexpr std::size_t k_text_tokens = 256;
+  const std::size_t total_tokens = video_tokens + guide_tokens + patches + audio_tokens + k_text_tokens;
+  const std::size_t est_arena_bytes = (std::size_t(400) << 20) + total_tokens * (std::size_t(78) << 10);
+  return est_arena_bytes + (std::size_t(2560) << 20);
+}
+
+int choose_window_stride(int win_t, int window_overlap) {
+  if (window_overlap > 0) {
+    const int want_o = std::clamp(int(std::nearbyint(double(window_overlap) * 5.0 / 17.0)), 5, win_t - 5);
+    return std::clamp(((win_t - want_o + 2) / 5) * 5, 5, win_t - 5);
+  }
+  if (win_t >= 27) return win_t - 12;
+  if (win_t == 22) return 15;
+  return std::max(5, ((win_t - 7) / 5) * 5);
+}
+
+Window build_window_span(int start_t, int win_t, int win_audio, int win_ref_audio,
+                         int total_audio_t, int total_ref_audio_t, bool is_first, bool is_last) {
+  const double origin = time_span(start_t);
+  const auto audio_start = [&](int total_t, int span_t) {
+    if (span_t <= 0) return 0;
+    return is_last ? (total_t - span_t) : std::clamp(int(std::nearbyint(origin)), 0, total_t - span_t);
+  };
+  return Window{
+      .video_begin = start_t, .video_len = win_t,
+      .audio_begin = audio_start(total_audio_t, win_audio), .audio_len = win_audio,
+      .ref_audio_begin = audio_start(total_ref_audio_t, win_ref_audio), .ref_audio_len = win_ref_audio,
+      .time_origin = origin,
+      .video_weights = pyramid_weights(win_t, is_first, is_last),
+      .audio_weights = pyramid_weights(win_audio, is_first, is_last),
+  };
+}
+
+struct WindowPackShared {
+  const Encoded& e;
+  const Geometry& g;
+  std::span<const Sheet> sheets;
+  const std::vector<std::vector<float>>& sheet_rows;
+  const std::vector<std::vector<float>>& keyframe_rows;
+  std::span<const PackedRefMod> refmods;
+  const Frame& target;
+  const Frame& guide;
+  const PcrgGuideMasks& pcrg;
+  const std::vector<float>& full_guide_rows;
+  const std::vector<float>& full_ref_audio_rows;
+  bool has_guide = false;
+  bool has_ref_audio = false;
+};
+
+PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, const Prompt& win_prompt,
+                                bool is_windowed, bool is_window_rope_global, bool has_custom_prompts) {
+  if (win.video_begin < 0 || win.video_len <= 0 || win.video_begin + win.video_len > sh.g.video_t)
+    fail("pack_windows: video window out of bounds");
+  if (win.video_begin % 5 != 0 || (win.video_len >= 5 && (win.video_len - 2) % 5 != 0))
+    fail("pack_windows: window violates MiniMax-H3 5-token phase invariant");
+  if (win.audio_begin < 0 || win.audio_len < 0 || win.audio_begin + win.audio_len > sh.g.audio_t)
+    fail("pack_windows: audio window out of bounds");
+  if (sh.has_ref_audio && (win.ref_audio_begin < 0 || win.ref_audio_len < 0 || win.ref_audio_begin + win.ref_audio_len > sh.g.reference_t))
+    fail("pack_windows: reference audio window out of bounds");
+
+  const int guide_cells = sh.guide.rows * sh.guide.cols;
+  const int g_len = sh.has_guide ? std::min(win.video_len, sh.e.guide.t) : 0;
+  const int g_begin = !sh.has_guide ? 0
+                                    : ((sh.e.guide.t == sh.g.video_t)
+                                           ? win.video_begin
+                                           : std::min(win.video_begin, ((sh.e.guide.t - g_len) / 5) * 5));
+  const std::size_t g_tok_off = std::size_t(g_begin) * guide_cells;
+  const std::size_t g_tok_cnt = std::size_t(g_len) * guide_cells;
+  const std::span<const float> win_guide_rows =
+      sh.has_guide ? std::span<const float>(sh.full_guide_rows.data() + g_tok_off * k_row_floats, g_tok_cnt * k_row_floats)
+                   : std::span<const float>{};
+
+  auto slice_mask = [&](const std::vector<std::uint8_t>& mask) -> std::span<const std::uint8_t> {
+    if (!sh.has_guide || mask.empty()) return {};
+    return std::span<const std::uint8_t>(mask.data() + g_tok_off, g_tok_cnt);
+  };
+  const std::span<const std::uint8_t> win_keep = slice_mask(sh.e.guide.keep);
+  const std::span<const std::uint8_t> win_pcrg_keep = sh.pcrg.active ? slice_mask(sh.pcrg.keep_only) : std::span<const std::uint8_t>{};
+  const std::span<const std::uint8_t> win_pcrg_cache = sh.pcrg.active ? slice_mask(sh.pcrg.cache_only) : std::span<const std::uint8_t>{};
+
+  if (is_windowed && sh.has_guide && !win_keep.empty() && !sh.pcrg.active && count_kept(win_keep) == 0)
+    fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");
+
+  const int win_px_begin = pixel_frame_start(win.video_begin);
+  const int win_px_end = pixel_frame_start(win.video_begin + win.video_len);
+  std::vector<PackedKeyframe> win_keyframes;
+  for (std::size_t ki = 0; ki < sh.e.keyframes.size(); ++ki) {
+    const Keyframe& kf = sh.e.keyframes[ki];
+    if (kf.frame_index >= win_px_begin && kf.frame_index < win_px_end)
+      win_keyframes.push_back({kf.frame_index - win_px_begin, kf.t, sh.keyframe_rows[ki]});
+  }
+
+  std::vector<float> win_ref_audio_rows;
+  if (sh.has_ref_audio && win.ref_audio_len > 0) {
+    win_ref_audio_rows.reserve(std::size_t(audio_streams) * win.ref_audio_len * audio_in);
+    for (int st = 0; st < audio_streams; ++st) {
+      const std::size_t off = (std::size_t(st) * sh.e.sound.reference_t + win.ref_audio_begin) * audio_in;
+      const std::size_t cnt = std::size_t(win.ref_audio_len) * audio_in;
+      win_ref_audio_rows.insert(win_ref_audio_rows.end(), sh.full_ref_audio_rows.begin() + off,
+                                sh.full_ref_audio_rows.begin() + off + cnt);
+    }
+  }
+
+  PackedSequence packed = build_sequence({
+      .prompt_tags = win_prompt.tags, .keyframes = win_keyframes, .sheets = sh.sheets, .sheet_rows = sh.sheet_rows,
+      .target = sh.target, .video_t = win.video_len, .audio_t = win.audio_len, .has_ref_audio = sh.has_ref_audio,
+      .ref_audio_t = win.ref_audio_len, .ref_audio_rows = win_ref_audio_rows, .has_guide = sh.has_guide,
+      .guide = sh.guide, .guide_t = g_len, .guide_rows = win_guide_rows, .guide_keep = win_keep,
+      .pcrg_active = sh.pcrg.active, .pcrg_keep = win_pcrg_keep, .pcrg_cache = win_pcrg_cache,
+      .refmods = sh.refmods,
+      .rope_shift = is_window_rope_global ? win.time_origin : 0.0,
+      .is_remake = sh.g.is_remake,
+  });
+
+  PackedWindow pw;
+  pw.layout = std::move(packed.layout);
+  pw.cond_video = std::move(packed.cond_video);
+  pw.cond_audio = std::move(packed.cond_audio);
+  if (has_custom_prompts) pw.text = win_prompt.states;
+  return pw;
+}
+
+}
+
+WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
+                        int window_frames, int window_overlap, std::size_t effective_vram_budget,
+                        int video_h, int video_w) {
+  auto single = [&] {
+    Window w = build_window_span(0, total_video_t, total_audio_t, total_ref_audio_t,
+                                 total_audio_t, total_ref_audio_t, true, true);
+    return WindowPlan{.window_t = total_video_t, .stride_t = total_video_t, .overlap_t = 0, .windows = {std::move(w)}};
+  };
+  if (total_video_t < 12 || (total_video_t - 2) % 5 != 0) return single();
+
+  int win_t = 0;
+  bool auto_windowed = false;
+  std::size_t est_single_pass_bytes = 0;
+  if (window_frames > 0) {
+    win_t = snap_window_tokens(window_frames);
+  } else {
+    est_single_pass_bytes = estimate_single_pass_bytes(total_video_t, total_audio_t, total_ref_audio_t, video_h, video_w);
+    if (effective_vram_budget == 0 || est_single_pass_bytes <= effective_vram_budget) return single();
+    auto_windowed = true;
+    win_t = effective_vram_budget >= (std::size_t(14) << 30) ? 42
+                                                             : (effective_vram_budget >= (std::size_t(9) << 30) ? 27 : 22);
+  }
+  if (total_video_t <= win_t) return single();
+
+  const int stride_t = choose_window_stride(win_t, window_overlap);
+  std::vector<int> starts;
+  for (int s = 0; s + win_t < total_video_t; s += stride_t) starts.push_back(s);
+  const int last_s = total_video_t - win_t;
+  if (starts.empty() || starts.back() != last_s) starts.push_back(last_s);
+
+  const int win_audio = total_audio_t > 0 ? std::min(total_audio_t, window_audio_ticks(win_t)) : 0;
+  const int win_ref_audio = total_ref_audio_t > 0 ? std::min(total_ref_audio_t, window_audio_ticks(win_t)) : 0;
+
+  WindowPlan plan{.window_t = win_t, .stride_t = stride_t, .overlap_t = win_t - stride_t,
+                  .auto_windowed = auto_windowed, .est_single_pass_bytes = est_single_pass_bytes};
+  plan.windows.reserve(starts.size());
+  for (std::size_t i = 0; i < starts.size(); ++i) {
+    plan.windows.push_back(build_window_span(starts[i], win_t, win_audio, win_ref_audio,
+                                             total_audio_t, total_ref_audio_t, i == 0, i + 1 == starts.size()));
+  }
+  return plan;
+}
+
+std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan) {
+  const std::size_t n_win = plan.windows.size();
+  if (n_win <= 1 || prompt.empty()) return {};
+
+  const std::string_view sep = (prompt.find(" || ") != std::string_view::npos)
+                                   ? std::string_view(" || ")
+                                   : ((prompt.find('\n') == std::string_view::npos &&
+                                       prompt.find(" | ") != std::string_view::npos)
+                                          ? std::string_view(" | ")
+                                          : std::string_view{});
+  if (sep.empty()) return {};
+
+  std::vector<std::string> parts;
+  std::size_t pos = 0;
+  while (pos <= prompt.size()) {
+    const std::size_t next = prompt.find(sep, pos);
+    const std::string_view seg = trim(next == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, next - pos));
+    if (!seg.empty()) parts.push_back(std::string(seg));
+    if (next == std::string_view::npos) break;
+    pos = next + sep.size();
+  }
+  if (parts.size() < 2) return {};
+
+  std::vector<std::string> out(n_win);
+  for (std::size_t wi = 0; wi < n_win; ++wi) out[wi] = parts[std::min(wi, parts.size() - 1)];
+  return out;
+}
+
+WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings,
+                               const WindowPlan& plan, bool is_window_rope_global,
+                               std::span<const Prompt> window_prompts) {
+  const h3_inputs eff_inputs = inputs_with_keyframe_canvas(inputs, e);
+  const Geometry g = geometry(eff_inputs, settings);
+  check_pieces(e, g, settings.audio_mode);
+  check_knots(settings.knots, "pack_windows");
+  if (plan.windows.empty()) fail("pack_windows: empty window plan");
+  if (plan.is_windowed() && inputs.cfg_scale > 1.0f)
+    fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
+  if (plan.is_windowed() && settings.keyframe_until > 0.f && !e.keyframes.empty())
+    fail("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or increase --window-frames");
+  if (!window_prompts.empty() && window_prompts.size() != plan.windows.size())
+    fail("pack_windows: window_prompts size must match plan.windows size");
+
+  const std::span<const Sheet> sheets = encoded_sheets(e);
+  const Frame target = frame_of(g.height / k_latent_pixels, g.width / k_latent_pixels);
+  const bool has_guide = g.guide_frames > 0;
+  const Frame guide = has_guide ? frame_of(e.guide.h, e.guide.w) : Frame{};
+  const PcrgGuideMasks pcrg = has_guide ? split_pcrg_guide(e.guide, guide) : PcrgGuideMasks{};
+  const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : settings.audio_mode;
+  const bool has_ref_audio = eff_audio != AudioMode::none && g.reference_t > 0;
+  const std::uint64_t seed = inputs.seed;
+
+  std::vector<float> full_guide_rows;
+  if (has_guide) {
+    full_guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
+    augment(full_guide_rows, settings.visual_aug, seed, cond_video_stream);
+  }
+  const std::vector<std::vector<float>> sheet_rows_list = build_cond_rows<Sheet>(sheets, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> kf_rows_list = build_cond_rows<Keyframe>(e.keyframes, settings.visual_aug, seed);
+  const std::vector<std::vector<float>> rm_rows_list = build_refmod_rows(e.refmods, settings.visual_aug, settings.audio_aug, seed);
+  const std::vector<PackedRefMod> packed_rms = pack_refmod_views(e.refmods, rm_rows_list);
+  std::vector<float> full_ref_audio_rows;
+  if (has_ref_audio) {
+    full_ref_audio_rows = audio_rows(e.sound.reference, e.sound.reference_t);
+    augment(full_ref_audio_rows, settings.audio_aug, seed, cond_audio_stream);
+  }
+
+  const WindowPackShared shared{e, g, sheets, sheet_rows_list, kf_rows_list, packed_rms, target, guide, pcrg,
+                                full_guide_rows, full_ref_audio_rows, has_guide, has_ref_audio};
+  const bool has_sparse_guide = has_guide && (!e.guide.keep.empty() || !e.guide.cache.empty());
+  WindowPackContext ctx;
+  ctx.windows.reserve(plan.windows.size());
+  for (std::size_t wi = 0; wi < plan.windows.size(); ++wi) {
+    const Prompt& win_prompt = window_prompts.empty() ? e.prompt : window_prompts[wi];
+    PackedWindow pw = pack_single_window(shared, plan.windows[wi], win_prompt,
+                                         plan.is_windowed(), is_window_rope_global, !window_prompts.empty());
+    if (plan.is_windowed() && has_sparse_guide && !ctx.windows.empty() &&
+        (pw.cond_video.size() != ctx.windows.front().cond_video.size() ||
+         (window_prompts.empty() && pw.layout.rows != ctx.windows.front().layout.rows)))
+      fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");
+    ctx.windows.push_back(std::move(pw));
+  }
+
+  init_request_noise(ctx.base_request, e, g, eff_audio, inputs, settings, !plan.is_windowed());
+  return ctx;
+}
+
+layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg) {
+  if (cond_layout.segments.empty() || cond_layout.segments.front().kind != Kind::text)
+    fail("build_uncond_layout: conditional layout must begin with a text segment");
+  const int neg_rows = int(prompt_neg.tags.size());
+  if (neg_rows <= 0 || prompt_neg.states.size() != std::size_t(neg_rows) * model::text_dim)
+    fail("build_uncond_layout: negative prompt needs positive rows and 5120-wide states");
+  const int cond_text_rows = cond_layout.segments.front().end - cond_layout.segments.front().begin;
+  const double delta_t = double(neg_rows - cond_text_rows);
+
+  std::vector<Segment> segments;
+  segments.reserve(cond_layout.segments.size());
+  std::vector<double> positions;
+  const int new_total = cond_layout.rows - cond_text_rows + neg_rows;
+  positions.reserve(std::size_t(new_total) * 3);
+
+  segments.push_back({0, neg_rows, Kind::text, 0, 0, 0, false});
+  for (int i = 0; i < neg_rows; ++i) positions.insert(positions.end(), {double(i), 0.0, 0.0});
+
+  int row_cursor = neg_rows;
+  for (std::size_t si = 1; si < cond_layout.segments.size(); ++si) {
+    const Segment& s = cond_layout.segments[si];
+    const int n = s.end - s.begin;
+    segments.push_back({row_cursor, row_cursor + n, s.kind, s.t, s.h, s.w, s.is_sparse});
+    for (int r_in = s.begin; r_in < s.end; ++r_in) {
+      const int er = cond_layout.engine_row[r_in];
+      const double* p = cond_layout.positions.data() + std::size_t(er) * 3;
+      positions.insert(positions.end(), {p[0] + delta_t, p[1], p[2]});
+    }
+    row_cursor += n;
+  }
+  return layout::regroup(segments, positions, prompt_neg.tags);
+}
+
+std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t,
+                                 float final_step_size_scale, float min_raw_t) {
+  if (steps < 1) fail("piflow_sigmas: steps must be at least 1");
+  if (!(shift_video > 0.f)) fail("piflow_sigmas: shift_video must be positive");
+  if (!(final_step_size_scale > 0.f)) fail("piflow_sigmas: final_step_size_scale must be positive");
+  if (min_raw_t < 0.f || max_raw_t > 1.f || min_raw_t >= max_raw_t)
+    fail("piflow_sigmas: require 0 <= min_raw_t < max_raw_t <= 1");
+
+  const double min_t = double(min_raw_t);
+  const double max_t = double(max_raw_t);
+  const double scale = double(final_step_size_scale);
+  const double shift = double(shift_video);
+  const double end_t = (max_t - min_t) * scale / (double(steps - 1) + scale) + min_t;
+  std::vector<float> sigmas;
+  sigmas.reserve(std::size_t(steps) + 1);
+  for (int i = 0; i < steps; ++i) {
+    const double raw_t =
+        (steps == 1) ? max_t : max_t + (end_t - max_t) * (double(i) / double(steps - 1));
+    const double shifted = (shift * raw_t) / (1.0 + (shift - 1.0) * raw_t);
+    sigmas.push_back(float(shifted));
+  }
+  sigmas.push_back(0.f);
+  for (std::size_t i = 1; i < sigmas.size(); ++i)
+    if (!(sigmas[i] < sigmas[i - 1]))
+      fail("piflow_sigmas: parameters produced a non-strictly-decreasing sigma schedule");
+  return sigmas;
+}
+
+}

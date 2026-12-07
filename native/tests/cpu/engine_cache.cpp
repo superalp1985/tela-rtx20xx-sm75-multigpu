@@ -1,0 +1,362 @@
+#include "check.h"
+#include "engine/cache.h"
+#include "engine/media.h"
+#include "engine/request.h"
+#include "engine/stages.h"
+
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+
+using namespace h3;
+namespace fs = std::filesystem;
+
+namespace {
+
+std::uint64_t hash_of(const void* data, std::size_t bytes, std::uint64_t h = 1469598103934665603ull) {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  for (std::size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+
+std::vector<float> values(std::size_t count, std::uint64_t seed) {
+  std::vector<float> out(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::uint64_t z = seed + 0x9E3779B97F4A7C15ull * (i + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull, z = (z ^ (z >> 27)) * 0x94D049BB133111EBull, z ^= z >> 31;
+    out[i] = float(z >> 40) * 0x1p-24f - 0.5f;
+  }
+  return out;
+}
+
+struct Counts {
+  int prompt = 0, sheet = 0, guide = 0, sound = 0;
+  bool is_guide_broken = false;
+};
+
+std::size_t picture_bytes(int w, int h) { return std::size_t(w) * h * 3; }
+
+engine::Encoders stand_ins(Counts& counts) {
+  engine::Encoders e;
+  e.sheets = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.sheet;
+    const std::vector<h3_picture> pics = engine::input_sheets(in);
+    std::vector<engine::Sheet> out;
+    out.reserve(pics.size());
+    for (std::size_t i = 0; i < pics.size(); ++i) {
+      const int h = g.sheets[i].height / 16, w = g.sheets[i].width / 16;
+      out.push_back(engine::Sheet{values(std::size_t(24) * h * w, hash_of(pics[i].rgb, picture_bytes(pics[i].width, pics[i].height))), h, w});
+    }
+    return out;
+  };
+  e.guide = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.guide;
+    if (counts.is_guide_broken) throw std::runtime_error("the guide encoder failed");
+    const int t = (g.guide_frames - 5) / 17 * 5 + 2, h = g.guide_height / 16, w = g.guide_width / 16;
+    return engine::Guide{values(std::size_t(24) * t * h * w, hash_of(in.guide, std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height))), t, h, w};
+  };
+  e.sound = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.sound;
+    const std::uint64_t h = hash_of(in.audio, std::size_t(g.sound_cut) * 2 * sizeof(float));
+    return engine::Sound{values(std::size_t(64) * g.reference_t, h), values(std::size_t(64) * g.audio_t, h + 1), g.reference_t, g.audio_t};
+  };
+  e.prompt = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.prompt;
+    std::uint64_t h = hash_of(in.prompt, std::strlen(in.prompt));
+    for (const h3_picture& pic : engine::input_sheets(in)) h = hash_of(pic.rgb, picture_bytes(pic.width, pic.height), h);
+    h = hash_of(in.guide, std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height), h);
+    engine::Prompt p;
+    const std::vector<float> v = values(std::size_t(40) * model::text_dim, h);
+    for (float x : v) p.states.push_back(__nv_bfloat16(x));
+    p.tags.assign(40, 1);
+    return p;
+  };
+  return e;
+}
+
+std::string logged(const std::function<void()>& call) {
+  const fs::path file = check::scratch("cache.log");
+#ifdef _WIN32
+  auto fd_dup = _dup;
+  auto fd_dup2 = _dup2;
+  auto fd_close = _close;
+  auto fd_fileno = _fileno;
+#else
+  auto fd_dup = ::dup;
+  auto fd_dup2 = ::dup2;
+  auto fd_close = ::close;
+  auto fd_fileno = ::fileno;
+#endif
+  const int saved = fd_dup(2);
+  std::FILE* out = std::fopen(file.string().c_str(), "w");
+  fd_dup2(fd_fileno(out), 2);
+  try {
+    call();
+  } catch (...) {
+    fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+    throw;
+  }
+  fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+  std::string text;
+  {
+    std::ifstream in(file);
+    text.assign((std::istreambuf_iterator<char>(in)), {});
+  }
+  fs::remove(file);
+  return text;
+}
+
+std::string bytes_of(const model::Request& request) {
+  const fs::path file = check::scratch("cache.safetensors");
+  engine::request::write(request, file);
+  std::ifstream in(file, std::ios::binary);
+  std::string bytes((std::istreambuf_iterator<char>(in)), {});
+  fs::remove(file);
+  return bytes;
+}
+
+void expect_counts(const char* when, const Counts& got, int prompt, int sheet, int guide, int sound) {
+  std::printf("%-34s encodes: prompt %d  sheet %d  guide %d  sound %d\n", when, got.prompt, got.sheet, got.guide, got.sound);
+  check::require(got.prompt == prompt && got.sheet == sheet && got.guide == guide && got.sound == sound,
+                 std::string(when) + ": expected encodes " + std::to_string(prompt) + "/" + std::to_string(sheet) + "/" + std::to_string(guide) + "/" + std::to_string(sound) + " (prompt/sheet/guide/sound)");
+}
+
+void expect_log(const std::string& log, const std::string& line) {
+  std::printf("  log: %s", log.c_str());
+  check::require(log == "cache " + line + "\n", "the log reads \"" + log + "\", expected \"cache " + line + "\"");
+}
+
+}  // namespace
+
+int main() {
+  return check::run("engine_cache", [] {
+    {
+      std::vector<std::uint8_t> kf_a(std::size_t(64) * 64 * 3, 10), kf_b(std::size_t(64) * 64 * 3, 200);
+      h3_inputs kf_in{};
+      kf_in.prompt = "fl2va cache";
+      kf_in.width = 64, kf_in.height = 64, kf_in.frames = 5;
+      engine::PackSettings kf_s;
+      kf_s.audio_mode = engine::AudioMode::generate;
+      engine::KeyframeInputs kfi{.first = {kf_a.data(), 64, 64, 0.0}, .last = {kf_b.data(), 64, 64, 0.0}};
+      const engine::Geometry gk = engine::geometry(kf_in, kf_s, &kfi);
+
+      int prompt_calls = 0, kf_calls = 0;
+      engine::Encoders enc{};
+      enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+        ++prompt_calls;
+        engine::Prompt p;
+        p.tags.assign(4, 1);
+        p.states.resize(std::size_t(4) * model::text_dim);
+        return p;
+      };
+      enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry& g) {
+        ++kf_calls;
+        const std::size_t n = std::size_t(24) * (g.height / 16) * (g.width / 16);
+        return std::vector<engine::Keyframe>{{0, std::vector<float>(n, 1.f), 1, g.height / 16, g.width / 16},
+                                             {g.frames - 1, std::vector<float>(n, 2.f), 1, g.height / 16, g.width / 16}};
+      };
+      engine::Cache kcache("fl2va-v1", std::move(enc));
+      bool is_hit = false;
+      std::string log = logged([&] { is_hit = kcache.refresh(kf_in, gk, false, &kfi).is_hit; });
+      check::require(!is_hit && prompt_calls == 1 && kf_calls == 1, "FL2VA cold cache encodes prompt and keyframes");
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss keyframes=miss");
+
+      log = logged([&] { is_hit = kcache.refresh(kf_in, gk, false, &kfi).is_hit; });
+      check::require(is_hit && prompt_calls == 1 && kf_calls == 1, "FL2VA warm cache hits prompt and keyframes");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=hit");
+
+      kf_b[100] ^= 1;
+      log = logged([&] { is_hit = kcache.refresh(kf_in, gk, false, &kfi).is_hit; });
+      check::require(!is_hit && prompt_calls == 2 && kf_calls == 2, "1-byte last_frame change busts prompt and keyframes");
+      expect_log(log, "prompt=miss sheet=hit guide=hit sound=hit keyframes=miss");
+
+      std::vector<std::uint8_t> rm_guide(std::size_t(5) * 64 * 64 * 3, 42), rm_sh(std::size_t(64) * 64 * 3, 99);
+      h3_picture rm_pic{rm_sh.data(), 64, 64, 0.0};
+      h3_inputs rm_in{};
+      rm_in.prompt = "remake cache";
+      rm_in.guide = rm_guide.data(), rm_in.guide_frames = 5, rm_in.guide_width = 64, rm_in.guide_height = 64, rm_in.guide_fps = 24.f;
+      rm_in.sheets = &rm_pic, rm_in.sheet_count = 1;
+      rm_in.width = 64, rm_in.height = 64, rm_in.frames = 5;
+      engine::PackSettings rm_s;
+      rm_s.is_remake = true, rm_s.pins = {0};
+      const engine::Geometry g_rm = engine::geometry(rm_in, rm_s);
+      int rm_p = 0, rm_sh_c = 0, rm_gd = 0, rm_sd = 0, rm_kf = 0;
+      engine::Encoders rm_enc{};
+      rm_enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+        ++rm_p;
+        return engine::Prompt{std::vector<__nv_bfloat16>(std::size_t(4) * model::text_dim), std::vector<std::uint8_t>(4, 1)};
+      };
+      rm_enc.sheets = [&](const h3_inputs&, const engine::Geometry&) {
+        ++rm_sh_c;
+        return std::vector<engine::Sheet>{{std::vector<float>(24 * 16, 1.f), 4, 4}};
+      };
+      rm_enc.guide = [&](const h3_inputs&, const engine::Geometry&) {
+        ++rm_gd;
+        return engine::Guide{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4};
+      };
+      rm_enc.sound = [&](const h3_inputs&, const engine::Geometry& g) {
+        ++rm_sd;
+        return engine::Sound{{}, std::vector<float>(std::size_t(64) * g.audio_t, 0.f), 0, g.audio_t};
+      };
+      rm_enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry&) {
+        ++rm_kf;
+        return std::vector<engine::Keyframe>{{0, std::vector<float>(24 * 16, 1.f), 1, 4, 4}};
+      };
+      engine::Cache rm_cache("remake-v1", std::move(rm_enc));
+      log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_rm, false, nullptr).is_hit; });
+      check::require(!is_hit && rm_p == 1 && rm_sh_c == 1 && rm_gd == 1 && rm_sd == 1 && rm_kf == 1,
+                     "remake cold cache encodes silent sound and pinned keyframes");
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss keyframes=miss");
+      rm_sh[0] ^= 1;
+      log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_rm, false, nullptr).is_hit; });
+      check::require(!is_hit && rm_p == 1 && rm_sh_c == 2 && rm_gd == 1 && rm_sd == 1 && rm_kf == 2,
+                     "remake sheet edit busts sheet+keyframes while keeping text-only prompt cached");
+      expect_log(log, "prompt=hit sheet=miss guide=hit sound=hit keyframes=miss");
+      engine::Geometry g_non_rm = g_rm;
+      g_non_rm.is_remake = false;
+      log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_non_rm, false, nullptr).is_hit; });
+      check::require(!is_hit && rm_gd == 2, "toggling is_remake busts guide cache digest");
+    }
+
+    const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));
+    const fs::path sheet_file = check::data_root() / "S1-01/input/sheet.png";
+    engine::Picture sheet;
+    if (fs::exists(sheet_file)) {
+      sheet = engine::read_picture(sheet_file);
+    } else {
+      sheet.width = 2836, sheet.height = 3544;
+      sheet.rgb.resize(std::size_t(sheet.width) * sheet.height * 3);
+      for (std::size_t i = 0; i < sheet.rgb.size(); ++i) sheet.rgb[i] = static_cast<std::uint8_t>((i * 31 + 17) & 0xff);
+    }
+    check::require(clip.count == 74, "the crush clip decoded to " + std::to_string(clip.count) + " frames, not 74");
+    const std::string prompt = "<Subject 1> is the woman of <Picture 1>.";
+
+    h3_inputs a{};
+    a.guide = clip.frames.data(), a.guide_frames = 73, a.guide_width = clip.width, a.guide_height = clip.height, a.guide_fps = 24.f;
+    a.sheet = sheet.rgb.data(), a.sheet_width = sheet.width, a.sheet_height = sheet.height;
+    a.prompt = prompt.c_str();
+    a.audio = clip.audio.data(), a.audio_samples = clip.audio_samples, a.audio_rate = clip.audio_rate, a.audio_channels = 2;
+    a.seed = 1001;
+    h3_inputs b = a;
+    b.guide = clip.frames.data() + picture_bytes(clip.width, clip.height);
+
+    engine::PackSettings settings;
+    settings.megapixels = 0.5;
+    settings.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
+    const engine::Geometry g = engine::geometry(a, settings);
+
+    Counts batch;
+    engine::Cache cache("encoders-v1", stand_ins(batch));
+    const auto refresh = [&](const h3_inputs& in) { return cache.refresh(in, g); };
+    bool is_hit = true;
+
+    std::string log = logged([&] { is_hit = refresh(a).is_hit; });
+    expect_counts("clip A, cold", batch, 1, 1, 1, 1);
+    expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+    check::require(!is_hit, "a cold render reported a cache hit");
+
+    log = logged([&] { is_hit = refresh(b).is_hit; });
+    expect_counts("clip B, same sheet and sound", batch, 2, 1, 2, 1);
+    expect_log(log, "prompt=miss sheet=hit guide=miss sound=hit");
+    check::require(!is_hit, "a render with a new guide reported a full cache hit");
+    const std::string batch_request = bytes_of(engine::pack(refresh(b).encoded, b, settings));
+    expect_counts("clip B again (all cached)", batch, 2, 1, 2, 1);
+
+    Counts alone;
+    engine::Cache fresh("encoders-v1", stand_ins(alone));
+    const std::string alone_request = bytes_of(engine::pack(fresh.refresh(b, g).encoded, b, settings));
+    expect_counts("clip B alone, fresh engine", alone, 1, 1, 1, 1);
+    check::require(batch_request == alone_request, "the batch's request for clip B is not the one rendered alone, bit for bit");
+    std::printf("clip B: the batch's request equals the one from a fresh engine (%zu bytes)\n", batch_request.size());
+
+    log = logged([&] { is_hit = refresh(b).is_hit; });
+    expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
+    check::require(is_hit, "the same inputs again were not a full hit");
+
+    h3_inputs seed = b;
+    seed.seed = 1002;
+    log = logged([&] { is_hit = refresh(seed).is_hit; });
+    check::require(is_hit && batch.prompt == 2 && batch.guide == 2, "a new seed re-encoded something");
+    h3_inputs text = b;
+    const std::string other_prompt = prompt + " She waves.";
+    text.prompt = other_prompt.c_str();
+    log = logged([&] { refresh(text); });
+    expect_counts("another prompt text", batch, 3, 1, 2, 1);
+    expect_log(log, "prompt=miss sheet=hit guide=hit sound=hit");
+    refresh(b);
+    expect_counts("back to the first prompt", batch, 4, 1, 2, 1);
+    log = logged([&] { refresh(a); });
+    expect_counts("clip A after B (one slot per piece)", batch, 5, 1, 3, 1);
+    expect_log(log, "prompt=miss sheet=hit guide=miss sound=hit");
+
+    engine::Picture touched = sheet;
+    touched.rgb[picture_bytes(sheet.width, sheet.height) / 2] ^= 1;
+    h3_inputs one_byte = a;
+    one_byte.sheet = touched.rgb.data();
+    log = logged([&] { refresh(one_byte); });
+    expect_counts("one sheet byte changed", batch, 6, 2, 3, 1);
+    expect_log(log, "prompt=miss sheet=miss guide=hit sound=hit");
+
+    engine::Cache other_encoders("encoders-v2", stand_ins(batch));
+    log = logged([&] { is_hit = other_encoders.refresh(a, g).is_hit; });
+    expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+    check::require(!is_hit, "encoders with another identity hit the cache");
+
+    Counts flaky;
+    engine::Cache survivor("encoders-v1", stand_ins(flaky));
+    flaky.is_guide_broken = true;
+    check::require(check::error_of([&] { survivor.refresh(a, g); }).find("guide encoder failed") != std::string::npos, "the encoder's error was not passed on");
+    flaky.is_guide_broken = false;
+    survivor.refresh(a, g);
+    expect_counts("after a failed guide encode", flaky, 1, 1, 2, 1);
+
+    {
+      engine::Picture sheet2 = sheet;
+      sheet2.rgb[0] ^= 0x5A;
+      h3_picture pics[2] = {
+          {sheet.rgb.data(), sheet.width, sheet.height, 0.0},
+          {sheet2.rgb.data(), sheet2.width, sheet2.height, 0.25},
+      };
+      h3_inputs m = a;
+      m.sheets = pics, m.sheet_count = 2;
+      const engine::Geometry gm = engine::geometry(m, settings);
+
+      Counts mc;
+      engine::Cache mcache("encoders-v1", stand_ins(mc));
+      log = logged([&] { is_hit = mcache.refresh(m, gm).is_hit; });
+      expect_counts("2-sheet cold", mc, 1, 1, 1, 1);
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+      check::require(!is_hit, "2-sheet cold must miss");
+
+      log = logged([&] { is_hit = mcache.refresh(m, gm).is_hit; });
+      expect_counts("2-sheet warm", mc, 1, 1, 1, 1);
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
+      check::require(is_hit, "2-sheet repeat must hit");
+
+      engine::Picture sheet2_mod = sheet2;
+      sheet2_mod.rgb[picture_bytes(sheet2.width, sheet2.height) / 3] ^= 1;
+      h3_picture pics_mod[2] = {pics[0], {sheet2_mod.rgb.data(), sheet2_mod.width, sheet2_mod.height, 0.25}};
+      h3_inputs m_mod = m;
+      m_mod.sheets = pics_mod;
+      log = logged([&] { is_hit = mcache.refresh(m_mod, gm).is_hit; });
+      expect_counts("2-sheet, sheet 2 byte changed", mc, 2, 2, 1, 1);
+      expect_log(log, "prompt=miss sheet=miss guide=hit sound=hit");
+      check::require(!is_hit, "sheet 2 change must bust cache");
+
+      log = logged([&] { is_hit = mcache.refresh(m_mod, gm, true).is_hit; });
+      expect_counts("2-sheet bypass (--encode-cache off)", mc, 3, 3, 2, 2);
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+      check::require(!is_hit, "bypass must report miss");
+    }
+  });
+}

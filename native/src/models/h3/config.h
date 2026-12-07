@@ -1,0 +1,26 @@
+#pragma once
+
+namespace h3::model {
+
+inline constexpr int block_count = 50;
+inline constexpr int refiner_block_count = 2;
+inline constexpr int hidden = 5376;
+inline constexpr int heads = 56;
+inline constexpr int head_dim = 128;
+inline constexpr int ffn = 14336;
+inline constexpr int text_dim = 5120;
+inline constexpr int latent_channels = 24;
+inline constexpr int patch = 2;
+inline constexpr int video_in = latent_channels * patch * patch;
+inline constexpr int audio_in = 32;
+inline constexpr int audio_streams = 2;
+inline constexpr int curve_dim = 8;
+inline constexpr int curve_rows = 1025;
+inline constexpr int rope_freqs = 16;
+inline constexpr int modalities = 3;
+inline constexpr int mlp_rows = 4096;
+inline constexpr float eps = 1e-5f;
+inline constexpr float shift_video = 12.f;
+inline constexpr float shift_audio = 3.f;
+
+}

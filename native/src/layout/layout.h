@@ -1,0 +1,30 @@
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace h3::layout {
+
+enum class Kind : std::uint8_t { text, cond, cond_audio, ref_img, ref_audio, audio, video };
+
+struct Segment {
+  int begin = 0, end = 0;
+  Kind kind = Kind::text;
+  int t = 0, h = 0, w = 0;
+  bool is_sparse = false;
+};
+
+struct Layout {
+  int rows = 0;
+  std::vector<Segment> segments;
+  std::vector<double> positions;
+  std::vector<std::uint8_t> tags;
+  std::vector<std::int32_t> engine_row;
+  int reusable_begin = 0;
+  int ref_video_begin = 0, ref_video_end = 0;
+};
+
+Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags);
+
+}

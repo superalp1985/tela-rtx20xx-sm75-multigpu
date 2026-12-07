@@ -1,0 +1,64 @@
+#pragma once
+
+#include "engine/stages.h"
+
+#include <cstddef>
+#include <vector>
+
+namespace h3::engine {
+
+struct Window {
+  int video_begin = 0;
+  int video_len = 0;
+  int audio_begin = 0;
+  int audio_len = 0;
+  int ref_audio_begin = 0;
+  int ref_audio_len = 0;
+  double time_origin = 0.0;
+  std::vector<float> video_weights;
+  std::vector<float> audio_weights;
+};
+
+struct WindowPlan {
+  int window_t = 0;
+  int stride_t = 0;
+  int overlap_t = 0;
+  bool auto_windowed = false;
+  std::size_t est_single_pass_bytes = 0;
+  std::vector<Window> windows;
+
+  bool is_windowed() const { return windows.size() > 1; }
+};
+
+struct PackedWindow {
+  layout::Layout layout;
+  std::vector<float> cond_video;
+  std::vector<float> cond_audio;
+  std::vector<__nv_bfloat16> text;
+};
+
+struct WindowPackContext {
+  model::Request base_request;
+  std::vector<PackedWindow> windows;
+};
+
+int snap_window_tokens(int frames);
+
+int window_pixel_frames(int latent_t);
+int window_audio_ticks(int latent_t);
+
+std::vector<float> pyramid_weights(int len, bool is_first, bool is_last);
+
+WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
+                        int window_frames, int window_overlap, std::size_t effective_vram_budget,
+                        int video_h, int video_w);
+
+std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan);
+
+WindowPackContext pack_windows(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings,
+                               const WindowPlan& plan, bool is_window_rope_global,
+                               std::span<const Prompt> window_prompts = {});
+
+layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg);
+
+}

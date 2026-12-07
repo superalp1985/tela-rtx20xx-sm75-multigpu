@@ -1,0 +1,44 @@
+#pragma once
+
+#include "models/h3/dwd_head.h"
+#include "models/h3/dit.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <span>
+#include <vector>
+
+namespace h3::model {
+
+struct DwdCapture {
+  __nv_bfloat16* video_h = nullptr;
+  float* t_emb = nullptr;
+};
+
+void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,
+                           const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream);
+
+void step_euler(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
+                cudaStream_t stream);
+
+struct ContextWindow {
+  layout::Layout layout;
+  std::vector<float> cond_video;
+  std::vector<float> cond_audio;
+  int video_begin = 0, video_len = 0;
+  int audio_begin = 0, audio_len = 0;
+  std::vector<float> video_weights;
+  std::vector<float> audio_weights;
+  std::vector<__nv_bfloat16> text;
+  int pin_video_t = 0;
+  int pin_audio_t = 0;
+};
+
+Request make_window_request(const Request& base, const ContextWindow& win);
+Request make_window_request(const Request& base, std::span<const ContextWindow> windows);
+
+Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
+                       const plan::Settings& attention, cudaStream_t stream);
+
+}
