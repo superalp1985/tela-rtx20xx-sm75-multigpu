@@ -52,6 +52,16 @@ Any **Turing (`sm_75`) GPU with Tensor Cores and ≥ 6 GB VRAM** is supported—
 
 > Note: All helper scripts in `scripts/rtx2060/` default to `TELA_VRAM_BUDGET=auto`, automatically scaling residency for 6 GB–24 GB cards.
 
+### System RAM Requirements (Based on ~10.3–11.9 GB DiT Host Footprint + Zero-RAM `text=int4` `mmap`)
+
+| System RAM | Usable? | Expected Experience & Requirements |
+| :--- | :---: | :--- |
+| **8 GB** | ❌ **No** | The 10.3 GB INT4 DiT alone exceeds physical RAM; causes OOM crashes or severe pagefile thrashing. |
+| **16 GB** | ⚠️ **Barely / Tight** | OS (~4 GB) + `tela` (~11.5 GB) fills 16 GB. Close all background apps, use `--quant text=int4` (zero-RAM `mmap`), reserve **≥ 20 GB SSD pagefile**, and use the **offline-folded** video model (no `:branch` LoRA). Works for stills & short clips, slower than 32 GB due to unpinned transfers/paging. |
+| **24 GB** | ✅ **Yes** | Fits OS + 11.5 GB DiT comfortably with ~7–8 GB headroom; stable for both stills and offline-folded video. |
+| **32 GB** | ✅ **Recommended** | Tested sweet spot: with ≥ 20 GB free RAM, unlocks full pinned host DMA streaming for both stills and 15s multi-shot video. |
+| **64 GB+** | ✅ **Best** | Holds both the 10 GB DiT and 14.9 GB `text=int4` encoder in RAM simultaneously—new-prompt encoding drops to **~5 s** with zero disk reads. |
+
 ---
 
 ## Real-World Benchmarks (RTX 2060 6GB Minimum Spec)
