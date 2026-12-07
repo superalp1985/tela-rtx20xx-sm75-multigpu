@@ -16,7 +16,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 
 ---
 
-> **RTX 2060 6GB / Turing (`sm_75`) Community Port**: This fork adds Turing `sm_75` CUDA kernels (with warp-wide dynamic BF16→FP16 overflow scaling), zero-RAM `text=int4` `mmap` streaming, and persistent disk prompt caching. See **[README_RTX2060_SM75.md](README_RTX2060_SM75.md)** for RTX 2060 6GB benchmarks (`12s–41s` stills, `~2 min` 5.2s video+audio) and build/usage instructions.
+> **RTX 20-Series & Turing (`sm_75`) Community Port (RTX 2060 6GB/12GB, 2060S, 2070/S, 2080/S, 2080 Ti, Titan RTX, Tesla T4)**: Adds Turing `sm_75` Tensor Core CUDA kernels (with warp-wide dynamic BF16→FP16 overflow scaling), zero-RAM `text=int4` `mmap` streaming, persistent disk prompt caching, and pre-built Windows binaries in [Releases](https://github.com/wawo-123/tela-rtx2060-sm75/releases). See **[README_RTX2060_SM75.md](README_RTX2060_SM75.md)** for full GPU compatibility, benchmarks (`12s–41s` stills, `~2 min` 5.2s video+audio on 2060 6GB), and the complete speed optimization guide.
 
 ## About
 
