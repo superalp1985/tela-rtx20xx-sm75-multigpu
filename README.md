@@ -170,10 +170,21 @@ cmake --install build_sm75 --prefix dist
 
 ---
 
+## Known Limitations
+
+- **No Hardware FP8 / NVFP4 on Turing (`sm_75`)**: RTX 20-series lacks Ada/Hopper FP8 and Blackwell NVFP4 Tensor Cores, so DiT inference uses `dit=w4a8` (INT4 weights + INT8 activations) rather than `nvfp4`/`fp8`.
+- **Tensor Core Requirement (No GTX 16-Series / 10-Series)**: GTX 1650/1660/1660S/1660Ti and GTX 10-series lack Tensor Cores and cannot run the `sm_75` `mma.sync` kernels.
+- **New-Prompt Speed Is Storage-Bound on 32 GB RAM**: Because `text=int4` streams 14.9 GB via `mmap` to avoid RAM exhaustion alongside the 10 GB DiT, uncached new-prompt encoding is bounded by disk sequential read speed (~28 s on SATA SSD, ~5–6 s on NVMe SSD; 64 GB RAM avoids disk reads).
+- **Pre-built Binary Dependencies**: The Windows Release zip is built with CUDA 12.8 + MSVC and requires CUDA 12.x runtime DLLs, Visual C++ 2022 Redistributable (x64), and `ffmpeg`/`ffprobe` in `PATH`.
+- **Small Distant Faces in Wide Group Shots**: Due to 16× latent downsampling, distant small faces in crowded `1024×1024` frames may lose detail; use closer framing or `1280×960` / `1344×896` for crisp multi-person portraits.
+
+---
+
 ## Upstream & Credits
 
 Full credit goes to the upstream authors and open-weight model teams:
 
+- **Development & Optimization Tooling**: All Turing (`sm_75`) porting, black-image overflow debugging, `text=int4` streaming / disk prompt caching, offline LoRA folding, and system tuning for `tela` were performed using **Neon on the Antigravity platform**.
 - **Core Upstream Engine**: [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) (`v0.4.27`) — original bare-metal C++20/CUDA MiniMax-H3 engine (original documentation preserved in [README_UPSTREAM.md](README_UPSTREAM.md))
 - **Base Model**: [`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3)
 - **INT4 Quantized Weights**: [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)

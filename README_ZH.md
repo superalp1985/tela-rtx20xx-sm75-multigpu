@@ -170,10 +170,21 @@ cmake --install build_sm75 --prefix dist
 
 ---
 
+## 已知限制 (Known Limitations)
+
+- **硬件不支持 FP8 / NVFP4**：Turing（`sm_75`）架构没有 RTX 40 系的 FP8 和 RTX 50 系的 NVFP4 硬件指令，因此 DiT 推理固定使用 `dit=w4a8`（INT4 权重 + INT8 激活）。
+- **必须具备硬件 Tensor Core**：GTX 1650 / 1660 / 1660S / 1660 Ti 及 GTX 10 系列因无 Tensor Core，无法运行本仓库的 `sm_75` `mma.sync` 内核。
+- **32 GB 内存下全新提示词受限于硬盘读速**：为避免与 10 GB DiT 抢内存，`text=int4` 通过 `mmap` 流式读取 14.9 GB，因此首次新提示词编码受限于存储顺序读速（SATA SSD 约 28 s，NVMe SSD 约 5–6 s；若升级至 64 GB 内存可常驻内存免读盘）。
+- **免编译包运行库依赖**：Windows 预编译包基于 CUDA 12.8 + MSVC 构建，运行需本机 `PATH` 中包含 CUDA 12.x 运行库 DLL、Visual C++ 2022 运行库及 `ffmpeg`/`ffprobe`。
+- **多人远景小人脸细节**：受限于 16× 空间下采样，在 `1024×1024` 远景多人合照中单张人脸占像素过少可能发糊，建议使用中近景构图或 `1280×960` / `1344×896` 分辨率。
+
+---
+
 ## 参考与致谢仓库 (Upstream & Credits)
 
 本项目所有底层框架、模型与量化生态均归功于以下上游开源社区与团队：
 
+- **移植与性能优化工具声明**：本仓库对 `tela` 的 Turing (`sm_75`) 架构移植、全黑图动态缩放修复、`text=int4` 零内存流式读取、磁盘 Prompt 缓存及全链路性能优化，均使用 **Antigravity 平台的 Neon** 完成。
 - **上游推理引擎（Core Upstream Engine）**：[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)（`v0.4.27`）—— 原始纯 C++20/CUDA MiniMax-H3 引擎与文档（完整原版说明见 [README_UPSTREAM.md](README_UPSTREAM.md)）
 - **基础大模型（Base Model）**：[`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3)
 - **INT4 量化模型权重**：[`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)
