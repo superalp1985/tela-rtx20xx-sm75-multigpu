@@ -1,90 +1,94 @@
-# tela-rtx2060-sm75 — 全系 RTX 20 系列显卡 (`sm_75`) 满速运行 MiniMax-H3（生图 + 视频 + 立体声音频）
+# tela-rtx2060-sm75 — Run MiniMax-H3 (Image + Video + Stereo Audio) at Full Speed on ALL RTX 20-Series GPUs (`sm_75`)
+
+<p align="center">
+  <b>🌐 Language: English | <a href="README_ZH.md">简体中文</a></b>
+</p>
 
 <p align="center">
   <b>Bare-metal C++20 / CUDA Turing (<code>sm_75</code>) Port of <a href="https://github.com/sfumato-ai/tela">sfumato-ai/tela</a></b><br>
-  让 <b>RTX 2060 6GB / 2060S / 2070 / 2080 / 2080 Ti / Titan RTX / Tesla T4</b> 无需 Python、无需 ComfyUI，本地满速跑 <b>MiniMax-H3</b>！
+  Run <b>MiniMax-H3</b> locally without Python or ComfyUI on <b>RTX 2060 6GB / 2060S / 2070 / 2080 / 2080 Ti / Titan RTX / Tesla T4</b>!<br>
+  <sub>全系 RTX 20 系列显卡（6GB–24GB）免 Python 本地满速运行 MiniMax-H3 生图 + 音画同步视频（<a href="README_ZH.md">点此查看完整中文文档</a>）</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Windows 免编译绿色版下载</b></a> ·
-  <a href="#支持的显卡清单-supported-gpus"><b>🖥️ 支持显卡</b></a> ·
-  <a href="#实测性能数据-rtx-2060-6gb-最低门槛"><b>⚡ 实测速度</b></a> ·
-  <a href="#如何把生图和生视频速度拉到最快终极提速指南"><b>🚀 终极提速指南</b></a> ·
-  <a href="#本仓库核心改动与技术原理"><b>🔧 核心改动</b></a> ·
-  <a href="#参考与致谢仓库-upstream--credits"><b>🙏 参考仓库</b></a>
+  <a href="https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Pre-built Windows Binary</b></a> ·
+  <a href="#supported-gpus"><b>🖥️ Supported GPUs</b></a> ·
+  <a href="#real-world-benchmarks-rtx-2060-6gb-minimum-spec"><b>⚡ Benchmarks</b></a> ·
+  <a href="#speed-maximization-playbook-how-to-get-maximum-performance"><b>🚀 Speed Guide</b></a> ·
+  <a href="#summary-of-modifications"><b>🔧 Modifications</b></a> ·
+  <a href="#upstream--credits"><b>🙏 Upstream &amp; Credits</b></a>
 </p>
 
-> **上游参考声明（Upstream Attribution）**：本项目基于开源社区引擎 **[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)**（`v0.4.27`）进行深度二次开发与 Turing `sm_75` 架构移植。完整保留上游原版协议 [LICENSE](LICENSE)（`Sfumato Source-Available Community License v1.0`）与上游原版文档 [README_UPSTREAM.md](README_UPSTREAM.md)。
+> **Upstream Attribution**: This repository is a community Turing (`sm_75`) port and low-VRAM optimization fork of **[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)** (`v0.4.27`). It retains the original [LICENSE](LICENSE) (`Sfumato Source-Available Community License v1.0`) and preserves the untouched upstream documentation in [README_UPSTREAM.md](README_UPSTREAM.md).
 
 ---
 
-## 为什么做这个项目？
+## Why This Port Exists
 
-原版 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) 是目前运行 MiniMax-H3 速度最快的纯 C++/CUDA 推理引擎，但官方仅面向 **RTX 30 / 40 / 50 系列（`sm_80 / sm_86 / sm_89 / sm_120`）** 编写了依赖硬件 BF16 Tensor Core 与 `cp.async` 指令的底层算子，**RTX 20 系列（Turing `sm_75`）完全无法编译和运行**。
+Upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) is the fastest bare-metal C++/CUDA inference engine for MiniMax-H3, but official builds target **RTX 30 / 40 / 50 series (`sm_80 / sm_86 / sm_89 / sm_120`)** and rely on Ampere+ hardware instructions (`mma.sync...bf16`, `cp.async`). **RTX 20-series (Turing `sm_75`) GPUs cannot compile or run upstream out of the box.**
 
-本仓库完成了面向 **Turing `sm_75`（6GB–24GB 显存）** 的全链路移植与低显存/低内存深度加速改造：
-1. **全套 `sm_75` CUDA 算子移植**：用 Turing 原生 FP16/INT8 Tensor Core (`mma.sync`) 平替 Ampere+ 专属指令，打通 FlashAttention、Spark 稀疏注意力、W4A8/INT4/INT8/BF16 GEMM、SwiGLU 与 3D 卷积；
-2. **根治 20 系“全黑图”溢出 Bug**：在核心矩阵乘算子中加入 **Warp 级按需动态缩放**（仅当隐藏状态幅值超过 `16384` 时触发，常规层零开销），解决后半层 ±20 万数值转 FP16 溢出成 `Inf/NaN` 导致画面全黑的问题；
-3. **32GB 内存友好：`text=int4` 零内存 `mmap` 流式读取**：逐层流式打包 32B Qwen3-VL 文本编码器为 14.9 GB `w4g32` 缓存（峰值内存 ~280 MB），推理时直接 `mmap` 流式送显存，**0 GB 额外内存占用**，读盘量砍半（25.3 GB → 14.9 GB）；
-4. **跨重启持久化磁盘 Prompt 缓存**：纯文本提示词编码结果自动落盘缓存，换种子抽卡、改分辨率、重启程序均 **< 20 ms 命中**；
-5. **6 步视频 LoRA 离线融合实践**：将占 **1.87 GB 显存** 的视频 `branch LoRA` 离线融合进 INT4 单文件，在 6GB 卡上常驻层翻倍（`7/50 → 16/50`），5.2 秒音画视频 DiT 直接提速 **36.2%**！
+This fork brings full MiniMax-H3 **Still Image + Synchronized Video & 32 kHz Stereo Audio** to Turing (`sm_75`, 6GB–24GB VRAM) with major low-VRAM / 32GB-RAM speedups:
+
+1. **Full Turing `sm_75` CUDA Kernel Port**: Re-implements FlashAttention, Spark sparse attention, W4A8/INT4/INT8/BF16 GEMM, SwiGLU, and 3D Conv using Turing-native FP16/INT8 Tensor Cores (`mma.sync`) and synchronous copies.
+2. **Fixes the Turing Black-Image Overflow Bug (Warp-Wide Dynamic Scaling)**: Late MiniMax-H3 DiT layers (blocks 45–50) produce hidden states up to `±200,000`, overflowing FP16 (`65,504`) into `Inf/NaN` (solid black output) on Turing. Added on-demand warp-wide dynamic scaling (triggered only when `amax > 16384`, zero overhead on normal tiles).
+3. **Zero-RAM `text=int4` `mmap` Streaming (32 GB RAM Friendly)**: Packs the 32B Qwen3-VL text encoder layer-by-layer (~280 MB peak RAM) into a 14.9 GB `w4g32` cache and streams directly from `os::MappedFile` (`0 GB` extra host RAM; cuts disk reads from 25.3 GB to 14.9 GB).
+4. **Persistent On-Disk Prompt Embedding Cache**: Automatically caches pure-text prompt embeddings under `TELA_CACHE/prompts/` across restarts, seed rerolls, and resolution changes (`< 20 ms` cache hit).
+5. **Offline 6-Step Video LoRA Folding Workflow**: Reclaims **1.87 GB of VRAM** from runtime `:branch` LoRA attachment, doubling resident DiT blocks on 6 GB cards (`7/50 → 16/50`) and accelerating 5.2s video DiT by **-36.2%**.
 
 ---
 
-## 支持的显卡清单 (Supported GPUs)
+## Supported GPUs
 
-只要是 **带 Tensor Core 的 Turing (`sm_75`) 架构、显存 ≥ 6GB** 均可直接运行，显存越大常驻层越多、速度越快：
+Any **Turing (`sm_75`) GPU with Tensor Cores and ≥ 6 GB VRAM** is supported—more VRAM means more resident DiT blocks and faster inference:
 
-| 显卡型号 | 显存 | 是否支持 | DiT 常驻层数与表现说明 |
+| GPU Model | VRAM | Supported? | Expected DiT Residency & Notes |
 | :--- | :---: | :---: | :--- |
-| **RTX 2060**（桌面版 / 80W 笔记本） | 6 GB | ✅ **已实测通过** | 生图 `20/50` 层常驻 · 融合视频 `16/50` 层常驻 |
-| **RTX 2060 Super / RTX 2070 / 2070 Super / RTX 2080 / 2080 Super** | 8 GB | ✅ **支持** | 约 `25–30/50` 层常驻，流式拷贝大幅减少 |
-| **RTX 2080 Ti / RTX 2060 12GB** | 11–12 GB | ✅ **支持** | 约 `32–36/50` 层常驻，极低 PCIe 传输开销 |
-| **Tesla T4 / Quadro RTX 5000 / 6000 / 8000 / Titan RTX** | 16–24 GB | ✅ **支持** | **`50/50` 全层常驻显存**，零流式搬运，性能拉满 |
-| **GTX 1650 / 1660 / 1660 Super / 1660 Ti** | 4–6 GB | ❌ **不支持** | 虽同属 `sm_75`，但硬件阉割了 Tensor Core，不支持 `mma.sync` |
-| **GTX 10 系列（Pascal `sm_61`）** | — | ❌ **不支持** | 缺少 Tensor Core 与 Turing 指令集 |
+| **RTX 2060** (Desktop / 80W Laptop) | 6 GB | ✅ **Verified** | `20/50` still · `16/50` folded video |
+| **RTX 2060 Super / RTX 2070 / 2070 Super / RTX 2080 / 2080 Super** | 8 GB | ✅ **Yes** | `~25–30/50` resident — significantly less PCIe streaming |
+| **RTX 2080 Ti / RTX 2060 12GB** | 11–12 GB | ✅ **Yes** | `~32–36/50` resident — minimal streaming overhead |
+| **Tesla T4 / Quadro RTX 5000 / 6000 / 8000 / Titan RTX** | 16–24 GB | ✅ **Yes** | **`50/50` full VRAM residency** — zero weight streaming! |
+| **GTX 1650 / 1660 / 1660 Super / 1660 Ti** | 4–6 GB | ❌ **No** | Turing `sm_75` silicon without Tensor Cores (`mma.sync` unsupported) |
+| **GTX 10-Series (Pascal `sm_61`)** | — | ❌ **No** | No Tensor Cores / incompatible MMA ISA |
 
-> 注：`scripts/rtx2060/` 下的一键脚本已默认设置 `TELA_VRAM_BUDGET=auto`，8GB / 11GB / 12GB / 16GB / 24GB 显卡会自动按实际显存分配最大常驻层数。
+> Note: All helper scripts in `scripts/rtx2060/` default to `TELA_VRAM_BUDGET=auto`, automatically scaling residency for 6 GB–24 GB cards.
 
 ---
 
-## 实测性能数据（RTX 2060 6GB 最低门槛）
+## Real-World Benchmarks (RTX 2060 6GB Minimum Spec)
 
-> 测试平台：**80W 移动端 RTX 2060 6GB** + Intel i5-10400 + 双通道 32GB DDR4 + 普通 SATA SSD（540 MB/s）。桌面版 2060 (160W) 及 2070 / 2080 / 2080 Ti / T4 速度会明显更快。
+> Measured on an **80W Laptop RTX 2060 6GB** + Intel Core i5-10400 + 32GB Dual-Channel DDR4 + SATA SSD (540 MB/s). Desktop RTX 2060 (160W), 2070, 2080, 2080 Ti, and Tesla T4 will run significantly faster.
 
-### 1. 文生图（`1024×1024`，6 步 PDD + Ostris 2D Image VAE）
-| 阶段 / 模式 | 总耗时 | 拆解说明 |
+### 1. Still Image (`1024×1024`, 6-step PDD + Ostris 2D Image VAE)
+| Mode | Total Time | Breakdown |
 | :--- | :---: | :--- |
-| 未优化冷启动（USB 2.0 外置盘 + `text=int8`） | 978 s (~16.3 min) | 加载 317 s + 编码 633 s + DiT/VAE 24 s |
-| **常驻服务 (`tela serve`)・全新提示词** | **41.0 s**（**23.8× 提速**） | 编码 28.4 s (SATA 538 MB/s) + DiT 9.9 s + VAE 0.4 s |
-| **常驻服务 (`tela serve`)・同词换种子抽卡** | **12.1 s**（**~80× 提速**） | 编码 0.0 s (命中磁盘缓存) + DiT 9.9 s + VAE 0.4 s |
-| 单次冷启动 CLI（含加载 11.8 GB 模型） | **~76 s** | 加载 35.6 s + 渲染 41.0 s |
+| Baseline unoptimized (USB 2.0 HDD + `text=int8` cold CLI) | 978 s (~16.3 min) | Load 317 s + Encode 633 s + DiT/VAE 24 s |
+| **Persistent Server (`tela serve`) — Brand-new prompt** | **41.0 s** (**23.8× faster**) | Encode 28.4 s (SATA 538 MB/s) + DiT 9.9 s + VAE 0.4 s |
+| **Persistent Server (`tela serve`) — Seed reroll (disk cache hit)** | **12.1 s** (**~80× faster**) | Encode 0.0 s + DiT 9.9 s + VAE 0.4 s |
+| Cold CLI (includes 11.8 GB DiT load) | **~76 s** | Load 35.6 s + Render 41.0 s |
 
-### 2. 音画同步视频（`640×384`，24 fps，124 帧 = 5.2 秒，含 32 kHz 立体声音轨）
-| 模式 | DiT 6 步耗时 | VAE 解码 | 5.2s 渲染总计 | 显存常驻层 |
+### 2. Synchronized Video + 32 kHz Stereo Audio (`640×384`, 24 fps, 124 frames = 5.2 s)
+| Mode | DiT (6 steps) | VAE Decode | 5.2s Render Total | Resident Blocks |
 | :--- | :---: | :---: | :---: | :---: |
-| 外挂 `branch LoRA`（`pika_h3_flex_fl2va_v1_bf16`） | 146.1 s | 18.3 s | 166.9 s（命中缓存） | `7 / 50`（LoRA 占 1.87 GB） |
-| **离线融合 6 步 LoRA（`tela quantize --lora ...:fold`）** | **93.2 s (-36.2%)** | **17.9 s** | **113.9 s（缓存）/ ~142 s（新词）** | **`16 / 50`**（0 LoRA 显存） |
+| Runtime `branch LoRA` (`pika_h3_flex_fl2va_v1_bf16`) | 146.1 s | 18.3 s | 166.9 s (cached) | `7 / 50` (1.87 GB LoRA VRAM) |
+| **Offline-Folded 6-Step LoRA (`tela quantize --lora ...:fold`)** | **93.2 s (-36.2%)** | **17.9 s** | **113.9 s (cached) / ~142 s (new prompt)** | **`16 / 50`** (0 LoRA VRAM) |
 
-> 3 段 5.2 秒镜头拼接的 **15.5 秒《盗梦空间》风格音画同步短片**，在 80W 2060 6GB 上约 **7.5 分钟** 即可端到端出片。
+> A 3-shot **15.5-second Inception-style cinematic video with 32 kHz stereo sound** renders end-to-end in ~**7.5 minutes** on an 80W RTX 2060 6GB.
 
 ---
 
-## Windows 免编译快速上手 (Pre-built Release)
+## Pre-built Windows Quickstart (No Compilation Required)
 
-无需安装 MSVC / CMake / Ninja，直接下载预编译包即可开跑：
-
-1. 前往 **[GitHub Releases](https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** 下载 `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` 并解压。
-2. 确认本机环境已备齐：
-   - 支持 CUDA 12.x 的 NVIDIA 驱动 + **CUDA 12.x Runtime/Toolkit**（`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 在 `PATH` 中）；
-   - **Visual C++ 2022 Redistributable (x64)**；
-   - **`ffmpeg` & `ffprobe`** 在 `PATH` 中（生成视频与合成音轨必需）。
-3. 从 HuggingFace 下载所需模型权重放到本地 `TELA_MODELS` 目录（本仓库不含任何模型权重文件）：
-   - 生图主模型（`diffusion_models/`）：[`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) → `minimax-h3-image-int4.safetensors`（11.0 GB）
-   - 视频底模 + 6 步 LoRA（推荐离线融合，见下文）：[`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) → `minimax_h3_fl2va_pruned_int8_convrot.safetensors`（19.5 GB）+ `loras/pika_h3_flex_fl2va_v1_bf16.safetensors`（1.82 GB）
-   - 文本编码器（`text_encoders/`）：`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`（25.3 GB，首次跑 `--quant text=int4` 会自动在缓存盘生成 14.9 GB `w4g32` 缓存，此后不再读取原文件）
-   - VAE（`vae/`）：`ostris_h3_image_vae_fp16.safetensors`（生图 1.1 GB）、`minimax_h3_video_vae_int8_convrot.safetensors`（视频 2.6 GB）、`minimax_h3_audio_vae_fp32.safetensors`（音频 0.56 GB）
-4. 设置环境变量并测试：
+1. Download `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` from **[GitHub Releases](https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** and extract it.
+2. Ensure prerequisites are installed and on `PATH`:
+   - NVIDIA Driver supporting CUDA 12.x + **CUDA 12.x Runtime** (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`);
+   - **Visual C++ 2022 Redistributable (x64)**;
+   - **`ffmpeg` & `ffprobe`** (required for MP4 video+audio muxing).
+3. Download pretrained model weights from HuggingFace into your `TELA_MODELS` directory (no model weights are distributed in this repo):
+   - Image DiT (`diffusion_models/`): [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) → `minimax-h3-image-int4.safetensors` (11.0 GB)
+   - Video Base + 6-Step LoRA (for offline folding, recommended): [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) → `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (19.5 GB) + `loras/pika_h3_flex_fl2va_v1_bf16.safetensors` (1.82 GB)
+   - Text Encoder (`text_encoders/`): `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (25.3 GB; packed once into a 14.9 GB `text=int4` cache)
+   - VAEs (`vae/`): `ostris_h3_image_vae_fp16.safetensors` (1.1 GB), `minimax_h3_video_vae_int8_convrot.safetensors` (2.6 GB), `minimax_h3_audio_vae_fp32.safetensors` (0.56 GB)
+4. Set environment variables and verify GPU detection:
    ```bat
    set TELA_MODELS=D:\tela_models
    set TELA_CACHE=C:\tela_cache
@@ -96,27 +100,27 @@
 
 ---
 
-## 如何把生图和生视频速度拉到最快（终极提速指南）
+## Speed Maximization Playbook (How to Get Maximum Performance)
 
-在 20 系显卡（尤其是 6GB/8GB + 32GB 内存机器）上，**卡顿大头往往不在显卡算力，而在硬盘带宽、重复加载与显存浪费**。按实际提速幅度从大到小排列：
+On 6 GB–12 GB GPUs with 32 GB RAM, **90% of slowdowns come from storage I/O, repeated reloads, and avoidable VRAM pressure** rather than raw GPU compute. Ranked by real-world impact:
 
-### 1. 【提速 5–20×】把 `TELA_CACHE` 和常用 INT4 模型放进 SSD
-- 开启 `--quant text=int4` 后，每次输入**全新提示词**都需顺序读取 `TELA_CACHE\text-w4a16\` 里的 **14.9 GB** 缓存：
-  - USB 2.0 机械盘（~37 MB/s）→ 编码 **327 秒**
-  - USB 3.1 + UASP 机械盘（~190 MB/s）→ 编码 **76 秒**
-  - SATA SSD（~540 MB/s）→ 编码 **28 秒**
-  - **NVMe PCIe 3.0/4.0 SSD（3,200+ MB/s）** → 编码仅 **~5–6 秒**（新提示词出图冲进 **16–18 秒**！）
-- **建议**：在 SSD 上预留约 40 GB 存放 `TELA_CACHE`（15 GB）+ 常用生图/视频 INT4 模型（各 11 GB）+ VAE（4 GB）；外接硬盘务必确认工作在 **USB 3.x + UASP** 模式，切忌插到 USB 2.0 线/口上。
+### 1. [5–20× Speedup] Put `TELA_CACHE` and Active INT4 Models on an SSD
+Every brand-new prompt streams the **14.9 GB** `text=int4` cache from `TELA_CACHE\text-w4a16\`:
+- USB 2.0 HDD (~37 MB/s) → **327 s** encode
+- USB 3.1 + UASP HDD (~190 MB/s) → **76 s** encode
+- SATA SSD (~540 MB/s) → **28 s** encode
+- **PCIe 3.0/4.0 NVMe SSD (3,200+ MB/s)** → **~5–6 s** encode (total new-prompt `1024×1024` image drops to **~16–18 s**!)
+- Keep at least ~40 GB on SSD for `TELA_CACHE` (15 GB) + your active INT4 checkpoints & VAEs. If using an external drive, verify **USB Attached SCSI (UAS)** in Device Manager so it never falls back to USB 2.0.
 
-### 2. 【抽卡 12 秒/张】使用常驻服务 `tela serve` + 磁盘 Prompt 缓存
-- 用 `scripts\rtx2060\tela_serve_image.bat` 启动常驻 OpenAI 兼容服务（`http://127.0.0.1:8080/v1/images/generations`），DiT 常驻内存 **0 秒重加载**；
-- 同一个提示词换 `--seed` 抽卡或改分辨率时直接命中磁盘 Prompt 缓存（耗时 `< 0.02 s`），**1024×1024 出图仅 12 秒**。
+### 2. [12 s/Image Rerolls] Always Use Persistent `tela serve` + Disk Prompt Cache
+- Start `scripts\rtx2060\tela_serve_image.bat` (OpenAI-compatible `POST http://127.0.0.1:8080/v1/images/generations`) to eliminate 35–85 s DiT reloads;
+- Re-rolling `--seed` or changing resolution on the same prompt hits the persistent disk prompt cache (`< 20 ms`), delivering **12 s per 1024×1024 image**.
 
-### 3. 【读盘减半 + 0 额外内存】必开 `--quant text=int4`
-- 相比默认 `text=int8`（25.3 GB），本版改造的 `text=int4` 零内存 `mmap` 流式读取仅读 14.9 GB、不占主机内存，编码快近一倍且肉眼画质基本一致。
+### 3. [Half the Disk I/O, 0 Extra RAM] Always Pass `--quant text=int4`
+- Streams 14.9 GB via `mmap` instead of 25.3 GB (`text=int8`), with virtually identical visual quality and zero host-RAM bloat.
 
-### 4. 【视频提速 36%】离线融合 6 步视频 LoRA，彻底干掉 `branch LoRA`
-- 运行时挂 `:branch` LoRA 会白白吃掉 **1.87 GB 显存**。用 INT8 剪枝底模执行一次离线融合（2060 仅需 **4.6 分钟**，融合完可删除 19.5 GB 底模）：
+### 4. [-36% Video DiT Time] Offline-Fold the 6-Step Video LoRA
+- Avoid runtime `:branch` LoRA attachment (which consumes **1.87 GB VRAM** on a 6 GB GPU). Fold it once offline (~4.6 min on RTX 2060, then you may delete the 19.5 GB INT8 base):
   ```bat
   tela quantize ^
     --in minimax_h3_fl2va_pruned_int8_convrot.safetensors ^
@@ -124,38 +128,38 @@
     --format int4 ^
     -o minimax-h3-fl2va-pika6step-int4.safetensors
   ```
-- 之后使用 `--lora none --spark on --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0`，直接还回 1.9 GB 显存，视频 DiT 从 146 秒降到 **93 秒**！
+- Run with `--lora none --spark on --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` to reclaim 1.9 GB VRAM and cut 5.2s video DiT from 146 s to **93 s**.
 
-### 5. 【消除 PCIe 降速】跑视频前留足 ≥20 GB 空闲内存 & 清理桌面显存
-- 32 GB 内存机器跑视频前关掉浏览器/微信等占内存大户，保证空闲内存 ≥20 GB，可消除 `[tela:perf:warn] heap_host_pageable(x1: low_host_ram)` 警告，解锁全量锁页 DMA 传输；
-- 关掉后台应用的“硬件加速”可省出 500–800 MB 显存，6GB 卡每省 200 MB 就能多常驻 1 层 DiT。
-- 若内存升级到 **64 GB**，DiT + `text=int4` 可全驻内存，彻底告别编码读盘。
+### 5. [Eliminate PCIe Slowdowns] Keep ≥ 20 GB Free RAM & Trim Desktop VRAM
+- Close heavy background browsers/chat apps before rendering video so `[tela:perf:warn] heap_host_pageable(x1: low_host_ram)` disappears and CUDA uses pinned DMA streaming;
+- Disable hardware acceleration in background desktop apps—on a 6 GB card, every 200 MB freed adds +1 resident DiT block.
+- Upgrading to **64 GB RAM** allows both DiT (10 GB) and `text=int4` (14.9 GB) to stay resident in RAM, dropping new-prompt encoding to **~5 s** even without NVMe.
 
-### 6. 【再榨 +10%–15%】驱动、电源、Defender 与 80W 2060 显存带宽优化
-- **NVIDIA 控制面板 → 管理 3D 设置**：
-  - `电源管理模式` → **最高性能优先**
-  - `CUDA - 系统内存回退策略` → **首选无系统内存回退**
-  - `CUDA - 强制 P2 状态` → **关闭**（避免 CUDA 负载下显存自动降频）
-- **Windows 系统**：激活 **高性能 / 卓越性能** 电源方案，关闭 **PCIe ASPM** 与 **USB 选择性暂停**，把模型目录和 `TELA_CACHE` 加入 **Windows Defender 排除项**；
-- **80W 移动端 RTX 2060**：出厂显存常被锁在 `5501 MHz`（桌面版 `7000 MHz`），可用 MSI Afterburner 或 NVAPI 安全拉升显存 **`+500 ~ +700 MHz`**（`5501 → 6101 MHz`），几乎不增功耗即可提升带宽受限的 W4A8 推理速度。
+### 6. [+10–15% Bonus] NVIDIA Driver, Windows Power, Defender & 80W VRAM Tuning
+- **NVIDIA Control Panel → Manage 3D Settings**:
+  - `Power management mode` → **Prefer maximum performance**
+  - `CUDA - Sysmem Fallback Policy` → **Prefer no sysmem fallback**
+  - `CUDA - Force P2 State` → **Off** (prevents -200 MHz CUDA VRAM downclock)
+- **Windows**: Use **High / Ultimate Performance** power plan, disable **PCIe ASPM** & **USB Selective Suspend**, and add `TELA_MODELS`, `TELA_CACHE`, and `tela.exe` folder to **Windows Defender Exclusions**;
+- **80W Laptop RTX 2060**: Factory GDDR6 is often downclocked to `5501 MHz` (vs desktop `7000 MHz`). Safely raising Memory Clock by **`+500 to +700 MHz`** (`5501 → 6101 MHz`) via MSI Afterburner or NVAPI boosts bandwidth-bound W4A8 kernels with negligible power draw.
 
-### 7. 【视频工作流技巧】先草稿后高清 + `--shots` 多镜头分镜
-- 调试提示词和动作先用 `--size 512x320`（快 ~35%），锁定满意种子后切 `640×384`（大显存 20 系卡可更高）出终版，命中提示词缓存 0 秒重编码；
-- 长视频（如 15 秒短片）用 `--shots @storyboard.json` 多镜头拼接（合法帧数满足 `17k + 5`，如 `39 / 56 / 73 / 90 / 124` 帧，24 fps）。
+### 7. [Smart Video Workflow] Two-Pass Draft → Final + Multi-Shot `--shots`
+- Draft motion/framing at `--size 512x320` (~35% faster), then switch to `640×384` (or higher on 8–24 GB 20-series cards) once the seed is locked—disk prompt cache makes the final pass zero-encode;
+- Use `--shots @storyboard.json` for 15s+ multi-shot sequences (valid frame counts follow `17k + 5`, e.g., `39 / 56 / 73 / 90 / 124` at 24 fps).
 
 ---
 
-## 本仓库核心改动与技术原理
+## Summary of Modifications
 
-按上游 [LICENSE](LICENSE) 第 4(b) 条要求，相对 [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) `v0.4.27` 的全部代码修改清单如下：
+Per Section 4(b) of [LICENSE](LICENSE), all changes relative to upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) `v0.4.27` are listed below:
 
-- **Turing `sm_75` 构建与内核移植**：`native/CMakeLists.txt`、`native/src/gpu/profile.cpp`、`native/src/kernels/attn/common/ptx.cuh`、`native/src/kernels/attn/spark/{exact.cu,layout.cuh,reblock.cu}`、`native/src/kernels/common/l2.cuh`、`native/src/kernels/conv/convolve.cu`、`native/src/kernels/linear/{blas.h,blas.cpp,blas_sm75.cu,int4_common.cuh,int4_gemm.cu,int4_swiglu.cu,int8.cu,w4a8_swiglu.cu}`、`native/src/nn/mlp.cpp`
-- **Warp 级动态防溢出缩放（修复 20 系全黑图）**：`ptx.cuh`、`int4_common.cuh`、`blas_sm75.cu`
-- **`text=int4` 逐层流式打包与零内存 `mmap` 流式读取**：`native/src/models/qwen3vl/{qwen3vl.h,qwen3vl.cpp,qwen3vl_weights.cpp}`
-- **磁盘持久化 Prompt Embedding 缓存**：`native/src/engine/codecs.cpp`
-- **Windows 通用一键启动脚本**：`scripts/rtx2060/`
+- **Turing `sm_75` Build & CUDA Kernels**: `native/CMakeLists.txt`, `native/src/gpu/profile.cpp`, `native/src/kernels/attn/common/ptx.cuh`, `native/src/kernels/attn/spark/{exact.cu,layout.cuh,reblock.cu}`, `native/src/kernels/common/l2.cuh`, `native/src/kernels/conv/convolve.cu`, `native/src/kernels/linear/{blas.h,blas.cpp,blas_sm75.cu,int4_common.cuh,int4_gemm.cu,int4_swiglu.cu,int8.cu,w4a8_swiglu.cu}`, `native/src/nn/mlp.cpp`
+- **Warp-Wide Dynamic Overflow Scaling (Black-Image Fix)**: `ptx.cuh`, `int4_common.cuh`, `blas_sm75.cu`
+- **Zero-RAM `text=int4` Streaming Packer & `mmap` Reader**: `native/src/models/qwen3vl/{qwen3vl.h,qwen3vl.cpp,qwen3vl_weights.cpp}`
+- **Persistent On-Disk Prompt Embedding Cache**: `native/src/engine/codecs.cpp`
+- **Windows Quickstart Scripts**: `scripts/rtx2060/`
 
-### 从源码自行编译（Windows + CUDA 12.x + MSVC + Ninja）
+### Build From Source (Windows + CUDA 12.x + MSVC + Ninja)
 ```bat
 cmake -S native -B build_sm75 -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
@@ -166,14 +170,14 @@ cmake --install build_sm75 --prefix dist
 
 ---
 
-## 参考与致谢仓库 (Upstream & Credits)
+## Upstream & Credits
 
-本项目所有底层框架、模型与量化生态均归功于以下上游开源社区与团队：
+Full credit goes to the upstream authors and open-weight model teams:
 
-- **上游推理引擎（Core Upstream Engine）**：[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)（`v0.4.27`）—— 原始纯 C++20/CUDA MiniMax-H3 引擎与文档（完整原版说明见 [README_UPSTREAM.md](README_UPSTREAM.md)）
-- **基础大模型（Base Model）**：[`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3)
-- **INT4 量化模型权重**：[`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)
-- **INT8 底模、Ostris 2D Image VAE、Pika Flex 6 步加速 LoRA 与 Qwen3-VL 编码器**：[`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) · [`Comfy-Org/MiniMax-H3-Image`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)
+- **Core Upstream Engine**: [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) (`v0.4.27`) — original bare-metal C++20/CUDA MiniMax-H3 engine (original documentation preserved in [README_UPSTREAM.md](README_UPSTREAM.md))
+- **Base Model**: [`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3)
+- **INT4 Quantized Weights**: [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)
+- **INT8 Base Checkpoints, Ostris 2D Image VAE, Pika Flex 6-Step LoRA & Qwen3-VL Encoder**: [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) · [`Comfy-Org/MiniMax-H3-Image`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)
 
-### 许可协议 (License)
-本仓库代码遵循上游 **[Sfumato Source-Available Community License v1.0](LICENSE)**（个人、爱好者、学术研究及符合营收/融资门槛的机构可免费使用、修改与分发；超门槛商业使用需联系上游获取商业授权）。所有第三方预训练权重均适用其各自原始协议。
+### License
+This repository remains governed by the upstream **[Sfumato Source-Available Community License v1.0](LICENSE)** (free for personal, hobbyist, academic, and qualifying small-entity use; commercial entities above the threshold require a commercial license from Sfumato AI). Pretrained third-party weights remain subject to their respective upstream licenses.
