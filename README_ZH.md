@@ -1,4 +1,4 @@
-# tela-rtx2060-sm75 — 全系 RTX 20 系列显卡 (`sm_75`) 满速运行 MiniMax-H3（生图 + 视频 + 立体声音频）
+# tela-rtx20xx-sm75 — 全系 RTX 20 系列显卡 (`sm_75`) 满速运行 MiniMax-H3（生图 + 视频 + 立体声音频）
 
 <p align="center">
   <b>🌐 Language: <a href="README.md">English</a> | 简体中文</b>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Windows 免编译绿色版下载</b></a> ·
+  <a href="https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Windows 免编译绿色版下载</b></a> ·
   <a href="#支持的显卡清单-supported-gpus"><b>🖥️ 支持显卡</b></a> ·
   <a href="#实测性能数据-rtx-2060-6gb-最低门槛"><b>⚡ 实测速度</b></a> ·
   <a href="#如何把生图和生视频速度拉到最快终极提速指南"><b>🚀 终极提速指南</b></a> ·
@@ -88,7 +88,7 @@
 
 无需安装 MSVC / CMake / Ninja，直接下载预编译包即可开跑：
 
-1. 前往 **[GitHub Releases](https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** 下载 `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` 并解压。
+1. 前往 **[GitHub Releases](https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** 下载 `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` 并解压。
 2. 确认本机环境已备齐：
    - 支持 CUDA 12.x 的 NVIDIA 驱动 + **CUDA 12.x Runtime/Toolkit**（`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 在 `PATH` 中）；
    - **Visual C++ 2022 Redistributable (x64)**；

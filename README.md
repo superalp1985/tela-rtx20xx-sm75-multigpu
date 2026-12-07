@@ -1,4 +1,4 @@
-# tela-rtx2060-sm75 — Run MiniMax-H3 (Image + Video + Stereo Audio) at Full Speed on ALL RTX 20-Series GPUs (`sm_75`)
+# tela-rtx20xx-sm75 — Run MiniMax-H3 (Image + Video + Stereo Audio) at Full Speed on ALL RTX 20-Series GPUs (`sm_75`)
 
 <p align="center">
   <b>🌐 Language: English | <a href="README_ZH.md">简体中文</a></b>
@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Pre-built Windows Binary</b></a> ·
+  <a href="https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Pre-built Windows Binary</b></a> ·
   <a href="#supported-gpus"><b>🖥️ Supported GPUs</b></a> ·
   <a href="#real-world-benchmarks-rtx-2060-6gb-minimum-spec"><b>⚡ Benchmarks</b></a> ·
   <a href="#speed-maximization-playbook-how-to-get-maximum-performance"><b>🚀 Speed Guide</b></a> ·
@@ -88,7 +88,7 @@ Any **Turing (`sm_75`) GPU with Tensor Cores and ≥ 6 GB VRAM** is supported—
 
 ## Pre-built Windows Quickstart (No Compilation Required)
 
-1. Download `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` from **[GitHub Releases](https://github.com/wawo-123/tela-rtx2060-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** and extract it.
+1. Download `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` from **[GitHub Releases](https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** and extract it.
 2. Ensure prerequisites are installed and on `PATH`:
    - NVIDIA Driver supporting CUDA 12.x + **CUDA 12.x Runtime** (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`);
    - **Visual C++ 2022 Redistributable (x64)**;
