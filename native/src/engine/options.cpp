@@ -314,6 +314,15 @@ bool apply_memory_option(Options& options, std::string_view key, std::string_vie
     options.stage_split = parse_nonneg_int(key, value);
     if (options.stage_split > 0 && options.stage_split < 2)
       fail(key, value, "must be 0 (off) or at least 2 blocks");
+  } else if (key == "qkv-chunk") {
+    const std::string low = ascii_lower(value);
+    if (low == "auto")
+      options.attention.qkv_chunk = -1;
+    else {
+      const int n = number<int>(key, value, value);
+      if (n < 0) fail(key, value, "must be 0 or more, or 'auto'");
+      options.attention.qkv_chunk = n;
+    }
   } else if (key == "token-split") {
     options.token_split = parse_nonneg_int(key, value);
   } else if (key == "stage-device") {

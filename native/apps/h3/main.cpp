@@ -91,7 +91,7 @@ std::string usage_text() {
       "ref:   --ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]] [--ref-mask <path|off>] [--ref-vlm-drop on|off] [--ref-cache off|auto|dna|dna:<steps>]\n"
       "       --refmod <name|path>[:strength[:copies]] (bare names resolve inside $TELA_MODELS/refmods/)\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--preload-codecs on|off]\n"
-      "       [--stage-split <blocks>] [--stage-device <n>]  (two-GPU block pipeline: first N blocks on --device, rest on stage device)\n"
+      "       [--stage-split <blocks>] [--stage-device <n>] [--token-split 1] [--qkv-chunk <rows|auto>]  (two-GPU block pipeline: first N blocks on --device, rest on stage device)\n"
       "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
