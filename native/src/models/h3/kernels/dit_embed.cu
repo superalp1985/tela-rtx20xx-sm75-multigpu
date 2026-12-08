@@ -262,6 +262,25 @@ void denoise(const float* rows, int t, int h, int w, const float* x, float sigma
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void merge_video_rows_kernel(const float* __restrict__ peer, int t, int h, int w, int first_peer_row,
+                                       float* __restrict__ out) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::size_t(latent_channels) * t * h * w) return;
+  const int px = int(i % w), py = int(i / w % h);
+  const int frame = int(i / (std::size_t(w) * h) % t);
+  const std::size_t row = (std::size_t(frame) * (h / 2) + py / 2) * (w / 2) + px / 2;
+  if (int(row) >= first_peer_row) out[i] = peer[i];
+}
+
+void merge_video_rows(const float* peer, int t, int h, int w, int first_peer_row, float* out,
+                      cudaStream_t stream) {
+  require(peer != nullptr && out != nullptr && t > 0 && h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0,
+          "merge_video_rows needs a positive latent with even height and width");
+  const std::size_t total = std::size_t(latent_channels) * t * h * w;
+  merge_video_rows_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(peer, t, h, w, first_peer_row, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void denoise_audio(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
                    float audio_scale, float* out, cudaStream_t stream) {
   require(audio_t > 0, "denoise_audio needs a positive audio length");

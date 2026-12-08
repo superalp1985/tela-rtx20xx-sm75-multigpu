@@ -25,6 +25,12 @@ void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, f
 void denoise(const float* rows, int t, int h, int w, const float* x, float sigma, float* out,
              cudaStream_t stream, const float* mask = nullptr);
 
+// Token split: rank 1's video latent half lives in a separate device.  Layout
+// rows are patch-major ((frame, py, px)) while the latent is planar
+// ([c][frame][y][x]), so the hand-over is a per-element gather, not a memcpy:
+// every element whose patch row is >= first_peer_row is taken from `peer`.
+void merge_video_rows(const float* peer, int t, int h, int w, int first_peer_row, float* out, cudaStream_t stream);
+
 void denoise_audio(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
                    float audio_scale, float* out, cudaStream_t stream);
 

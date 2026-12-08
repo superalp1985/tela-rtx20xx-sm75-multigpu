@@ -10,9 +10,9 @@ Test box: 2× RTX 2080 Ti 22 GB (sm_75, Turing), NVLink NV2 (2 links × 25.78 GB
 
 | Flag | What it does | Measured (864×480, 124 frames, 4 steps) |
 | --- | --- | --- |
-| *(none)* | single GPU | **73.5 s** (DiT 63.1 · VAE 10.2) |
+| *(none)* | single GPU | **74.4 s** (DiT 63.7 · VAE 10.4) |
 | `--stage-split N --stage-device 1` | blocks 0..N-1 on GPU0, N..49 on GPU1, hidden state over NVLink | 70.8 s (**1.04×**) |
-| `--token-split 1 --stage-device 1` | both GPUs hold all 50 blocks, half the rows each, QKV halves exchanged per block | WIP |
+| `--token-split 1 --stage-device 1` | both GPUs hold all 50 blocks, the video rows are split in half, QKV halves exchanged per block | **50.0 s** (**1.49×**, DiT 1.62×) |
 
 For reference, the same clip on ComfyUI + Raylight (FSDP2 + Ulysses) on this box:
 291.7 s single, 104.9 s dual (2.78×).
@@ -27,24 +27,75 @@ useful VRAM fallback (e.g. bigger resolutions), not a speed path.
 
 ## Token split (sequence parallel)
 
-- Rows of the DiT hidden state are split between ranks: rank0 owns `[0, n/2)`,
-  rank1 owns `[n/2, n)`.
-- Every block: each rank projects QKV for its own rows, then the two ranks
-  exchange the missing halves over NVLink, then attention runs over all rows on
-  both ranks (redundantly — attention is ~12% of DiT time on this box).
-- Two host threads drive the two devices (one CUDA context per thread); a
-  2-party handshake (mutex + condvar) keeps them in lockstep per block.
-- At the end of the render the peer's latent rows are copied back to the primary
-  before VAE decode. `layout::Layout::engine_row` is a permutation (rows are
-  regrouped per segment), so that copy has to map engine rows back to layout rows.
+Status: **working and bit-identical to the single-GPU reference** (md5-equal MP4,
+PSNR = ∞ / SSIM = 1.0) on 320×192/22 f/2 steps and 864×480/124 f/4 steps.
 
-Communication volume: the full QKV of a block is `rows × 3·hidden × 2 B`
-(≈2.2 GB at 124 frames), i.e. ≈46 ms per block at 47 GB/s, ~9 s over a whole
-124-frame render. Expected end-to-end gain is therefore ~1.3–1.8×, in line with
-what Ulysses-based engines report for two GPUs (xDiT mochi: 1.77× on 2×L40).
+Final command (same weights/quantisation as the single-GPU baseline plus two flags):
 
-Status: the pipeline runs end-to-end but the output does not yet match the
-single-GPU reference (PSNR 9.8 dB). Active work.
+```
+cd native/build
+TELA_MODELS=/data/ai/video/models TELA_CACHE=/data/ai/video/cache ./tela render \
+  --checkpoint minimax-h3-fl2va-int4.safetensors \
+  --text-encoder qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
+  --quant dit=w4a8 --quant text=int4 --quant vae-video-dec=int8 \
+  --lora pika_h3_flex_fl2va_v1_bf16.safetensors:1.0:branch \
+  --spark on --audio generate --vram-budget 24gb \
+  --size 864x480 --frames 124 --steps 4 --seed 20261208 \
+  --prompt @/data/ai/video/prompt.txt --preview off \
+  --token-split 1 --stage-device 1 -o out.mp4
+```
+
+How it works:
+
+- **Only the video rows are split.** `layout.segments` locates the `Kind::video`
+  segment `[v0, v1)` (engine-row space) and rank0 gets `[v0, split)`, rank1
+  `[split, v1)`. Text/cond/audio/ref segments are short and are computed in full
+  on both ranks, so the QKV buffer is complete without segment-aware attention
+  tricks (the xDiT sequence-parallel choice). Each rank therefore owns at most
+  two row intervals: a prefix `[0, …)` and a suffix `[…, n)`.
+- **The split is snapped to a multiple of 128** (the w4a8 GEMM row tile,
+  `TELA_SPLIT_ALIGN_ROWS` overrides, `0` disables). With a misaligned boundary
+  (e.g. 8057) every rank starts its partial M-tile at a different row phase and
+  a handful of bf16 ulp differences appear; the int8 activation quantiser then
+  flips their LSBs and by the next block the whole tensor diverges (measured
+  PSNR 22 dB, first difference: 11 elements in 2 rows at block 43). Snapping to
+  128 keeps every GEMM tile on the same row boundary as a single-GPU pass and
+  the result is bitwise identical.
+- **Per block:** both ranks project QKV for their own intervals, a 2-party
+  handshake (mutex + condvar) signals the halves are ready, each rank
+  `cudaMemcpyPeerAsync`s only the peer's *video half* of QKV over NVLink
+  (issued on a stream of the source device, waited by the destination stream),
+  then attention runs over all rows redundantly on both ranks. Out-projection
+  and MLP are computed only for the owned intervals. A third handshake at the
+  end of the block (after a stream sync) prevents the next block's QKV write
+  from overtaking the peer's attention read of `qkv_shared`.
+- **End of render:** the peer's video latent half is merged into the primary
+  with a small kernel (`embed::merge_video_rows`). Video latents are planar
+  `[c][frame][y][x]` while layout rows are patch-major `(frame, py, px)`, so
+  this is a per-element gather, not a memcpy; the host-side latents that feed
+  the VAE are refreshed after the merge (the engine used to decode the
+  pre-merge, half-stale buffer).
+- The engine renders `stage2` on its own thread. `evaluate_with_capture` must
+  **not** also spawn its internal peer thread in token-split mode
+  (`Model::peer_render_external`): doing both drives the same peer model from
+  two host threads, double-counting the block handshakes and racing on
+  `qkv_shared` (this was the original "runs but output is garbage" bug).
+
+Measured (same seed/params, 2× RTX 2080 Ti, NVLink):
+
+| size | single | token split | speedup | output |
+| --- | --- | --- | --- | --- |
+| 320×192, 22 f, 2 steps | 2.39 s (DiT 1.47 · VAE 0.77) | 2.60 s (DiT 1.68 · VAE 0.77) | 0.92× (slower) | md5-equal, PSNR ∞ |
+| 864×480, 124 f, 4 steps | 74.4 s (DiT 63.7 · VAE 10.4) | 50.0 s (DiT 39.4 · VAE 10.3) | **1.49×** (DiT 1.62×) | md5-equal, PSNR ∞ |
+
+Small clips regress because each rank still pays the full weight load and the
+redundant attention (and VAE decode stays on one GPU); the cross-over is around
+a few thousand video tokens, matching the ComfyUI/Raylight experience
+(1.36× hot at 22 frames, 2.78× at 124 frames).
+
+Communication volume per block is now `video_rows × 3·hidden × 2 B` (~0.9 GB at
+124 frames instead of 2.2 GB), ≈19 ms at 47 GB/s. Attention is still duplicated
+(~12 % of DiT time); splitting heads Ulysses-style is the next step if needed.
 
 ## Engine fixes needed for any multi-device use
 

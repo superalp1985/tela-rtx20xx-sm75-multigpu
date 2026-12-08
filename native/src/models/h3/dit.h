@@ -223,6 +223,7 @@ struct Model {
   // Token split (sequence parallel): both devices hold all blocks; each owns half the rows.
   bool token_split = false;
   bool token_gather = false;  // only the primary rank drives the peer thread and P2P gather
+  bool peer_render_external = false;  // the engine already renders the peer on its own thread
   int token_rank = 0;
   struct Handshake {
     std::mutex m;
@@ -244,6 +245,7 @@ struct Model {
   Handshake* token_barrier = nullptr;  // shared by both ranks in this process
   __nv_bfloat16* qkv_shared = nullptr;   // persistent full-rows qkv buffer
   __nv_bfloat16* peer_qkv_shared = nullptr;
+  int peer_device = -1;  // device id of the token-split peer (for the per-block QKV gather)
 
   Model();
   ~Model();
@@ -311,6 +313,10 @@ Modulation assign_modulation(const Request& request, float sigma, float diff_thr
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream);
 
 Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base);
+
+// Token split: engine row where the peer's video half starts, plus the video
+// segment's engine-row bounds.  Both ranks must agree on this split.
+int token_video_split(const layout::Layout& layout, int* video_begin, int* video_end);
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
                const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream);

@@ -23,6 +23,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -31,6 +34,32 @@
 #include <vector>
 
 namespace h3::model {
+
+int token_video_split(const layout::Layout& layout, int* video_begin, int* video_end) {
+  const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
+                                  [](const layout::Segment& segment) { return segment.kind == layout::Kind::video; });
+  if (video == layout.segments.end()) throw std::runtime_error("token-split: layout has no video segment");
+  const int v0 = layout.engine_row[std::size_t(video->begin)];
+  const int v1 = v0 + (video->end - video->begin);
+  int half = (v1 - v0) / 2;
+  if (half <= 0) throw std::runtime_error("token-split: video row count too small to split");
+  // Snap the split to a multiple of the w4a8 GEMM row tile (128).  Both ranks
+  // then place every weight-matrix tile on the same row boundaries as a
+  // single-GPU pass, which keeps per-row GEMM results bitwise identical; a
+  // misaligned boundary shifts the partial tile and diverges by a few bf16 ulps
+  // that the int8 activation quantiser then amplifies.  TELA_SPLIT_ALIGN_ROWS
+  // overrides the granularity (0 disables the snap).
+  const char* align_env = std::getenv("TELA_SPLIT_ALIGN_ROWS");
+  const int align = align_env == nullptr ? 128 : std::atoi(align_env);
+  if (align > 0) {
+    const int snapped = ((v0 + half + align / 2) / align) * align;
+    if (snapped > v0 && snapped < v1) half = snapped - v0;
+  }
+  if (video_begin != nullptr) *video_begin = v0;
+  if (video_end != nullptr) *video_end = v1;
+  return v0 + half;
+}
+
 namespace {
 
 constexpr int k_inner = heads * head_dim;
@@ -38,6 +67,100 @@ constexpr float k_visual_pin = 0.999f;
 constexpr float k_audio_pin = 1.f;
 constexpr int k_mask_levels = 32;
 constexpr std::size_t k_row_mod_threshold = 16;
+
+// Token-split row ownership: only the video segment is cut in half, every other
+// segment (text / cond / audio / ref) is computed in full on both ranks.  The
+// owned rows therefore form at most two intervals: a prefix [0, end) and a
+// suffix [begin, n).  Attention still runs over all rows redundantly.
+struct RowInterval {
+  int begin = 0;
+  int end = 0;
+};
+
+struct SplitPlan {
+  bool active = false;  // video rows are split between the two ranks
+  RowInterval local[2];
+  int local_count = 0;
+  int peer_begin = 0;  // engine rows of the video half owned by the peer
+  int peer_end = 0;
+};
+
+SplitPlan make_split_plan(const Model& model, const layout::Layout& layout, int rows) {
+  SplitPlan plan;
+  if (!model.token_split) return plan;
+  int v0 = 0, v1 = 0;
+  const int split = token_video_split(layout, &v0, &v1);
+  // Step caches shrink the active row count; fall back to a full (duplicated)
+  // pass in that case so both ranks still execute the same barrier sequence.
+  if (rows != layout.rows || v1 > rows) return plan;
+  const int half = split - v0;
+  if (half <= 0 || half >= v1 - v0) throw std::runtime_error("token-split: video row count too small to split");
+  if (std::getenv("TELA_DEVCHECK"))
+    std::fprintf(stderr, "[split] rank%d rows=%d video=[%d,%d) half=%d split=%d layout_rows=%d\n", model.token_rank, rows,
+                 v0, v1, half, split, layout.rows);
+  plan.active = true;
+  if (model.token_rank == 0) {
+    plan.local[0] = {0, v0 + half};
+    plan.local_count = 1;
+    if (v1 < rows) plan.local[plan.local_count++] = {v1, rows};
+    plan.peer_begin = v0 + half;
+    plan.peer_end = v1;
+  } else {
+    if (v0 > 0) plan.local[plan.local_count++] = {0, v0};
+    plan.local[plan.local_count++] = {v0 + half, rows};
+    plan.peer_begin = v0;
+    plan.peer_end = v0 + half;
+  }
+  return plan;
+}
+
+// TELA_DUMP_H=1 dumps hidden states to TELA_DUMP_DIR for numerical comparison
+// between the single-GPU reference and the two token-split ranks.
+// TELA_DUMP_BLOCKS=a,b,c (default 0) and TELA_DUMP_TAGS=pre,qkv,attn,post (default all)
+// narrow the dump; files carry rank, step and block.
+bool dump_enabled(int block, const char* tag) {
+  static const char* const enabled = std::getenv("TELA_DUMP_H");
+  if (enabled == nullptr || *enabled == '\0' || std::string_view(enabled) == "0") return false;
+  static const std::vector<int> blocks = [] {
+    std::vector<int> out;
+    const char* spec = std::getenv("TELA_DUMP_BLOCKS");
+    if (spec == nullptr || *spec == '\0') return out;  // empty: all blocks
+    std::string text(spec);
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+      const std::size_t comma = text.find(',', pos);
+      const std::string item = text.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+      if (!item.empty()) out.push_back(std::atoi(item.c_str()));
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    return out;
+  }();
+  if (!blocks.empty() && std::find(blocks.begin(), blocks.end(), block) == blocks.end()) return false;
+  static const std::string tags = [] {
+    const char* spec = std::getenv("TELA_DUMP_TAGS");
+    return std::string(spec == nullptr ? "" : spec);
+  }();
+  return tags.empty() || tags.find(tag) != std::string::npos;
+}
+
+void dump_rows(const char* tag, const Model& model, const plan::Position& at, const __nv_bfloat16* data, int rows,
+               int cols, cudaStream_t stream) {
+  if (!dump_enabled(at.block, tag)) return;
+  const char* dir_env = std::getenv("TELA_DUMP_DIR");
+  const std::filesystem::path dir = (dir_env == nullptr || *dir_env == '\0') ? "/data/ai/video/out/dump" : dir_env;
+  std::vector<__nv_bfloat16> host(std::size_t(rows) * std::size_t(cols));
+  CUDA_CHECK(cudaMemcpyAsync(host.data(), data, host.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::filesystem::create_directories(dir);
+  const int rank = model.token_split ? model.token_rank : 0;
+  char name[512];
+  std::snprintf(name, sizeof(name), "%s/h_rank%d_step%d_blk%02d_%s.bin", dir.c_str(), rank, at.step, at.block, tag);
+  std::ofstream out(name, std::ios::binary);
+  const std::int32_t header[2] = {rows, cols};
+  out.write(reinterpret_cast<const char*>(header), sizeof(header));
+  out.write(reinterpret_cast<const char*>(host.data()), std::streamsize(host.size() * sizeof(__nv_bfloat16)));
+}
 
 void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix) {
   out.push_back({prefix + "attn.qkv_proj", 3 * k_inner, hidden});
@@ -302,43 +425,66 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
 
 void run_full_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                    const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
-                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac, int row_begin,
-                   int row_end) {
+                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac,
+                   const SplitPlan& split) {
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
   perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
 
-  const bool split_rows = model.token_gather && model.peer != nullptr && row_end > row_begin;
-  auto qkv_full = split_rows ? nn::Tensor<__nv_bfloat16>{model.qkv_shared, at.layout->rows, 3 * k_inner}
-                             : ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
+  const bool token = model.token_split;
+  if (token && model.qkv_shared == nullptr) throw std::runtime_error("token-split: qkv_shared is not allocated");
+  const int total = at.layout->rows;
+  auto qkv_full = token ? nn::Tensor<__nv_bfloat16>{model.qkv_shared, total, 3 * k_inner}
+                        : ac.alloc<__nv_bfloat16>(total, 3 * k_inner);
   {
     perf::Range nvtx_lin("linear");
-    qkv_lin.forward_slice(ac, norm1, h, row_begin, row_end - row_begin, qkv_full.slice(row_begin, row_end - row_begin),
-                          qkv_hooks);
+    if (split.active) {
+      for (int i = 0; i < split.local_count; ++i) {
+        const RowInterval& iv = split.local[i];
+        if (std::getenv("TELA_DEVCHECK"))
+          std::fprintf(stderr, "[qkv] rank%d blk%d slice [%d,%d)\n", model.token_rank, at.block, iv.begin, iv.end);
+        qkv_lin.forward_slice(ac, norm1, h, iv.begin, iv.end - iv.begin,
+                              qkv_full.slice(iv.begin, iv.end - iv.begin), qkv_hooks);
+        if (std::getenv("TELA_DEVCHECK")) {
+          const cudaError_t err = cudaStreamSynchronize(stream);
+          std::fprintf(stderr, "[qkv] rank%d blk%d slice [%d,%d) sync=%s\n", model.token_rank, at.block, iv.begin,
+                       iv.end, cudaGetErrorString(err));
+          if (err != cudaSuccess) throw std::runtime_error(std::string("token-split qkv slice: ") + cudaGetErrorString(err));
+        }
+      }
+    } else {
+      qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
+    }
   }
-  if (model.token_split && row_end > row_begin) {
-    const std::size_t row_elems = std::size_t(3 * k_inner);
-    const int total = at.layout->rows;
-    const int pb0 = row_begin == 0 ? row_end : 0;
-    const int pb1 = row_begin == 0 ? total : row_begin;
+  if (token) {
+    if (split.active && (model.peer_qkv_shared == nullptr || model.peer_device < 0 || model.peer_stream == nullptr ||
+                         model.peer_out_ev == nullptr))
+      throw std::runtime_error("token-split: peer QKV gather is not wired");
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d bar=%p blk=%d\n", model.token_rank, (void*)model.token_barrier, at.block);
     model.token_barrier->wait();
     if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d post-barrier1 blk=%d\n", model.token_rank, at.block);
-    if (split_rows && pb1 > pb0 && model.peer_qkv_shared != nullptr) {
-      // Per CUDA docs the peer copy must be issued on a stream of the SOURCE device.
-      CUDA_CHECK(cudaMemcpyPeerAsync(qkv_full.data + std::size_t(pb0) * row_elems, model.cuda_device,
-                                     model.peer_qkv_shared + std::size_t(pb0) * row_elems, model.peer->cuda_device,
-                                     std::size_t(pb1 - pb0) * row_elems * sizeof(__nv_bfloat16), model.peer_stream));
-      CUDA_CHECK(cudaEventRecord(model.peer_out_ev, model.peer_stream));
-      CUDA_CHECK(cudaStreamWaitEvent(stream, model.peer_out_ev, 0));
+    if (split.active) {
+      // Gather the peer's video half.  Per the CUDA docs the copy must be issued
+      // on a stream of the SOURCE device and waited on by the destination stream.
+      const std::size_t row_elems = std::size_t(3 * k_inner);
+      const int count = split.peer_end - split.peer_begin;
+      if (count > 0) {
+        CUDA_CHECK(cudaMemcpyPeerAsync(qkv_full.data + std::size_t(split.peer_begin) * row_elems, model.cuda_device,
+                                       model.peer_qkv_shared + std::size_t(split.peer_begin) * row_elems,
+                                       model.peer_device, std::size_t(count) * row_elems * sizeof(__nv_bfloat16),
+                                       model.peer_stream));
+        CUDA_CHECK(cudaEventRecord(model.peer_out_ev, model.peer_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, model.peer_out_ev, 0));
+      }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d pre-barrier2 blk=%d\n", model.token_rank, at.block);
     model.token_barrier->wait();
     if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d post-barrier2 blk=%d\n", model.token_rank, at.block);
   }
+  dump_rows("qkv", model, at, qkv_full.data, total, 3 * k_inner, stream);
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
@@ -348,6 +494,7 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
   attn::attend(args, plan, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+  dump_rows("attn", model, at, b.attn, total, k_inner, stream);
 }
 
 std::vector<float> build_pdd_grid(int n, float flow_shift) {
@@ -839,13 +986,8 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
   const gpu::Precision& precision = model.profile.precision;
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
   const int n = rows.active_rows;
-  int row0 = 0, row1 = n;
-  if (model.token_split) {
-    const int half = n / 2;
-    if (half <= 0 || half >= n) throw std::runtime_error("token-split: row count too small");
-    row0 = model.token_rank == 0 ? 0 : half;
-    row1 = model.token_rank == 0 ? half : n;
-  }
+  const SplitPlan split = make_split_plan(model, *at.layout, n);
+  dump_rows("pre", model, at, h, n, hidden, stream);
   const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
   const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
   const int ref_begin = at.layout->ref_video_begin, ref_end = std::min(at.layout->ref_video_end, n);
@@ -857,6 +999,10 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
       b.row_mod ? (b.use_step_staging ? b.step_row_mod : (b.row_mod + std::size_t(at.step) * b.row_mod_stride))
                 : nullptr;
   const float* curve = b.use_step_staging ? b.step_curve : (b.curve + std::size_t(at.step) * b.timesteps * curve_dim);
+  if (std::getenv("TELA_DEVCHECK"))
+    std::fprintf(stderr, "[blk] rank%d step%d blk%d curve=%p adaln=%p bw=%p bbias=%p h=%p qkv=%p\n", model.token_rank,
+                 at.step, at.block, (const void*)curve, (void*)b.adaln, (const void*)block.adaln,
+                 (const void*)block.adaln_bias, (void*)h, (void*)model.qkv_shared);
 
   constexpr int stride = 6 * hidden;
   norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
@@ -868,9 +1014,6 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
                           .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
   nn::AdaNorm norm2{.weight = block.norm2, .eps = eps, .shift = table + 3 * hidden, .scale = table + 4 * hidden,
                     .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
-  const nn::Tensor<__nv_bfloat16> h_gate = (row1 < n) ? h_t.slice(0, row1) : h_t;
-  const nn::Gate attn_gate = nn::Gate::ranged(h_gate, table + 2 * hidden, stride, ranges, count, row0, row_mod);
-  const nn::Gate mlp_gate = nn::Gate::ranged(h_gate, table + 5 * hidden, stride, ranges, count, row0, row_mod);
 
   struct LayoutTap {
     hessian::Capture* capture = nullptr;
@@ -894,7 +1037,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     if (b.qkv_chunk > 0 && fused_quant && !model.token_split)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
-      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, row0, row1);
+      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, split);
   }
 
   const bool fuse_gate = should_fuse_gate(model.profile);
@@ -905,13 +1048,6 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
   const nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
   const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
-  {
-    perf::Range nvtx_lin("linear");
-    nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
-    if (fuse_gate) out_lin.add_to(oc, attn_t.slice(row0, row1 - row0), attn_gate, out_hooks);
-    else out_lin.forward(oc, attn_t, y_t, out_hooks);
-  }
-
   if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
   ref_post.norm = &norm2;
 
@@ -921,17 +1057,44 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
                                .post_fc1_pre_act = (ref_active && bool(ref_blk.fc1)) ? &post_ref_fc1 : nullptr,
                                .post_fc2 = (ref_active && bool(ref_blk.fc2)) ? &post_ref_fc2 : nullptr,
                                .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
-  {
+  // The gated epilogues read/write h rows [begin, end) of this rank's share; for
+  // a prefix [0, end) the gate tensor is truncated to that many rows so the MLP
+  // row count matches, a suffix [begin, n) needs no truncation.
+  auto run_out = [&](int begin, int end) {
+    const nn::Tensor<__nv_bfloat16> h_gate = (end < n) ? h_t.slice(0, end) : h_t;
+    const nn::Gate gate = nn::Gate::ranged(h_gate, table + 2 * hidden, stride, ranges, count, begin, row_mod);
+    perf::Range nvtx_lin("linear");
+    nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
+    if (fuse_gate) out_lin.add_to(oc, attn_t.slice(begin, end - begin), gate, out_hooks);
+    else out_lin.forward(oc, attn_t, y_t, out_hooks);
+  };
+  auto run_mlp = [&](int begin, int end) {
+    const nn::Tensor<__nv_bfloat16> h_gate = (end < n) ? h_t.slice(0, end) : h_t;
+    const nn::Gate gate = nn::Gate::ranged(h_gate, table + 5 * hidden, stride, ranges, count, begin, row_mod);
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) {
-      mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
+      mlp.add_to(mc, norm2, gate, mlp_hooks);
     } else {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
-      nn::add_gated(mc, mlp_gate, y_t);
+      nn::add_gated(mc, gate, y_t);
     }
+  };
+  if (split.active && fuse_gate) {
+    for (int i = 0; i < split.local_count; ++i) run_out(split.local[i].begin, split.local[i].end);
+    for (int i = 0; i < split.local_count; ++i) run_mlp(split.local[i].begin, split.local[i].end);
+  } else {
+    run_out(0, n);
+    run_mlp(0, n);
   }
   if (ref_active) model.ref_lora->release(at.block, stream);
+  if (model.token_split) {
+    // Nothing in the next block may touch qkv_shared before the peer finished
+    // reading it here (attention consumes the whole buffer on both ranks).
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    model.token_barrier->wait();
+  }
+  dump_rows("post", model, at, h, n, hidden, stream);
 }
 
 void run_block(Model& model, const plan::Position& at, const Modulation& mod, const plan::Settings& attention,
@@ -1052,16 +1215,23 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   const Modulation mod = assign_modulation(request, sigma, diff_threshold_for_step(request, step));
   embed_layout_inputs(w, b, request, sigma, x_in, stream);
 
-  if (model.token_gather && model.peer != nullptr) {
+  const bool token_parallel = model.token_gather && model.peer != nullptr;
+  if (token_parallel) {
+    // Publish the peer's persistent QKV buffer once; both ranks need the full
+    // rows for the redundant attention pass.
     Model& peer = *model.peer;
     model.peer_qkv_shared = peer.qkv_shared;
+    peer.peer_qkv_shared = model.qkv_shared;
+  }
+  if (token_parallel && !model.peer_render_external) {
+    Model& peer = *model.peer;
     std::thread th([&peer, &request, step, &mod, &attention, s2 = peer.peer_stream, dev = peer.cuda_device] {
       cudaSetDevice(dev);
       run_dit_blocks_eager(peer, request, step, mod, attention, 0, block_count, false, s2);
     });
     run_dit_blocks_eager(model, request, step, mod, attention, 0, block_count, true, stream);
     th.join();
-  } else if (model.peer != nullptr && model.split_block > 0 && model.split_block < block_count) {
+  } else if (!token_parallel && model.peer != nullptr && model.split_block > 0 && model.split_block < block_count) {
     // Stage 1 on this device, stage 2 on the peer device; only h crosses the link.
     run_dit_blocks_eager(model, request, step, mod, attention, 0, model.split_block, true, stream);
     Model& peer = *model.peer;

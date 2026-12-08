@@ -19,6 +19,7 @@ struct h3_engine {
   bool stage2_plan_opened = false;
   cudaStream_t stream = nullptr;
   cudaStream_t stream2 = nullptr;
+  cudaStream_t stream_xfer0 = nullptr;  // device-0 stream used by rank 1 to pull rank 0's QKV half
   std::unique_ptr<h3::engine::Codecs> codecs;
   h3::engine::Cache cache;
   const h3::engine::GazeSet* active_gazes = nullptr;
@@ -37,8 +38,10 @@ struct h3_engine {
   ~h3_engine() {
     if (model.peer_in_ev) cudaEventDestroy(model.peer_in_ev);
     if (model.peer_out_ev) cudaEventDestroy(model.peer_out_ev);
+    if (stage2 && stage2->peer_out_ev) cudaEventDestroy(stage2->peer_out_ev);
     if (stage2 && stage2_plan_opened) h3::plan::close(stage2->plan);
     if (stream2) cudaStreamDestroy(stream2);
+    if (stream_xfer0) cudaStreamDestroy(stream_xfer0);
     h3::plan::close(model.plan);
     if (stream) cudaStreamDestroy(stream);
   }

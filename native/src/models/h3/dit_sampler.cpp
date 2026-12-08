@@ -843,7 +843,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   b.qkv_cfg_branch = 0;
   upload_request_inputs(model, request, steps, stream);
   detail::init_render_tables(model, request, eff_attn, stream);
-  if (model.peer != nullptr) {
+  if (model.peer != nullptr && !model.peer_render_external) {
     Model& peer = *model.peer;
     peer.buffers.qkv_stats_valid.fill(false);
     peer.buffers.qkv_cfg_branch = 0;

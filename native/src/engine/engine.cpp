@@ -15,12 +15,17 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
+#include "models/h3/kernels/dit_embed.h"
 #include "models/h3/video_vae.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fstream>
 #include <format>
 #include <limits>
 #include <memory>
@@ -383,6 +388,29 @@ model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc,
   };
 }
 
+namespace {
+
+void dump_latents(const char* name, const h3::model::Model& model, cudaStream_t stream) {
+  const char* enabled = std::getenv("TELA_DUMP_X");
+  if (enabled == nullptr || *enabled == '\0' || std::string_view(enabled) == "0") return;
+  const char* dir_env = std::getenv("TELA_DUMP_DIR");
+  const std::string dir = (dir_env == nullptr || *dir_env == '\0') ? "/data/ai/video/out/dump" : dir_env;
+  const auto& lat = model.buffers.latents;
+  std::vector<float> host(lat.floats);
+  if (lat.floats == 0) return;
+  CUDA_CHECK(cudaMemcpyAsync(host.data(), model.buffers.x, lat.floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::filesystem::create_directories(dir);
+  const std::string path = dir + "/" + name + ".bin";
+  std::ofstream out(path, std::ios::binary);
+  const std::int64_t header[2] = {static_cast<std::int64_t>(lat.video_floats),
+                                  static_cast<std::int64_t>(lat.floats)};
+  out.write(reinterpret_cast<const char*>(header), sizeof(header));
+  out.write(reinterpret_cast<const char*>(host.data()), std::streamsize(host.size() * sizeof(float)));
+}
+
+}  // namespace
+
 std::unique_ptr<lora::RefBranch> open_ref_lora(const Options& options) {
   if (options.codec_opsd.lora.empty()) return nullptr;
   check_file(options.codec_opsd.lora, "Ref LoRA");
@@ -453,10 +481,19 @@ void load_stage2(h3_engine& e, const lora::Stack& stack, const model::W4A4LoadOp
     e.stage2->token_barrier = e.model.token_barrier;
     e.model.token_split = true;
     e.model.token_gather = true;
+    e.model.peer_render_external = true;  // engine.cpp renders stage2 on its own thread
     e.model.token_rank = 0;
     e.stage2->token_split = true;
     e.stage2->token_gather = false;
     e.stage2->token_rank = 1;
+    e.model.peer_device = pdev;
+    e.stage2->peer_device = e.options.device;
+    // Rank 1 pulls rank 0's QKV half from device 0: issue the peer copy on a
+    // device-0 stream and signal its completion with a device-0 event.
+    if (!e.stream_xfer0) CUDA_CHECK(cudaStreamCreateWithFlags(&e.stream_xfer0, cudaStreamNonBlocking));
+    if (e.stage2->peer_out_ev == nullptr)
+      CUDA_CHECK(cudaEventCreateWithFlags(&e.stage2->peer_out_ev, cudaEventDisableTiming));
+    e.stage2->peer_stream = e.stream_xfer0;
   }
   log("stage_split", std::format("blocks 0..{} on cuda:{} | blocks {}..{} on cuda:{} (P2P)",
                                  e.options.stage_split - 1, e.options.device, e.options.stage_split,
@@ -1059,44 +1096,80 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
       model::prepare(*e.stage2, s.request, s.eff_attn, 0, e.stream2);
       CUDA_CHECK(cudaSetDevice(prev_dev));
     }
+    if (e.stage2 && e.options.token_split) {
+      if (e.model.qkv_shared == nullptr || e.stage2->qkv_shared == nullptr)
+        throw std::runtime_error("token-split: qkv_shared was not prepared");
+      e.model.peer_qkv_shared = e.stage2->qkv_shared;
+      e.stage2->peer_qkv_shared = e.model.qkv_shared;
+    }
     gpu::sync_setup(e.stream);
     out.restore_ms = since_ms(mark);
     attach_progress(s.request.layout.rows, std::max(1, int(s.request.sigmas.size()) - 1));
     mark = Clock::now();
     if (e.stage2 && e.options.token_split) {
       auto& peer = *e.stage2;
-      std::thread peer_render([&peer, &s, &e] {
+      std::exception_ptr peer_error;
+      std::thread peer_render([&peer, &s, &e, &peer_error] {
         cudaSetDevice(peer.cuda_device);
-        (void)model::render(peer, s.request, s.eff_attn, e.stream2);
+        try {
+          (void)model::render(peer, s.request, s.eff_attn, e.stream2);
+        } catch (...) {
+          peer_error = std::current_exception();
+        }
       });
-      e.result = model::render(e.model, s.request, s.eff_attn, e.stream);
+      try {
+        e.result = model::render(e.model, s.request, s.eff_attn, e.stream);
+      } catch (...) {
+        const std::exception_ptr main_error = std::current_exception();
+        peer_render.join();
+        try {
+          std::rethrow_exception(main_error);
+        } catch (const std::exception& ex) {
+          std::fprintf(stderr, "tela: token-split primary render failed: %s\n", ex.what());
+        }
+        if (peer_error) {
+          try {
+            std::rethrow_exception(peer_error);
+          } catch (const std::exception& ex) {
+            std::fprintf(stderr, "tela: token-split peer render failed: %s\n", ex.what());
+          }
+        }
+        throw;
+      }
       peer_render.join();
+      if (peer_error) {
+        try {
+          std::rethrow_exception(peer_error);
+        } catch (const std::exception& ex) {
+          std::fprintf(stderr, "tela: token-split peer render failed: %s\n", ex.what());
+        }
+        std::rethrow_exception(peer_error);
+      }
       {
         const layout::Layout& lay = s.request.active_layout(s.request.sigmas.back());
-        const int rows = lay.rows, half = rows / 2;
         auto& lat = e.model.buffers;
         auto& peer_lat = e.stage2->buffers;
-        const auto& er = lay.engine_row;  // layout row -> engine row (a permutation within segments)
-        for (const layout::Segment& seg : lay.segments) {
-          const int width = seg.kind == layout::Kind::video   ? model::video_in
-                            : seg.kind == layout::Kind::audio ? model::audio_in
-                                                              : 0;
-          if (width <= 0) continue;
-          const int base = seg.kind == layout::Kind::audio ? int(lat.latents.video_floats) : 0;
-          int lo = seg.end;  // engine_row is monotone inside a segment: peer owns a single contiguous run
-          for (int r = seg.begin; r < seg.end; ++r)
-            if (er[r] >= half) { lo = r; break; }
-          if (lo >= seg.end) continue;
-          const std::size_t off = std::size_t(base) + std::size_t(lo - seg.begin) * std::size_t(width);
-          const std::size_t bytes = std::size_t(seg.end - lo) * std::size_t(width) * sizeof(float);
-          CUDA_CHECK(cudaMemcpyPeerAsync(lat.x + off, e.model.cuda_device, peer_lat.x + off,
-                                         e.stage2->cuda_device, bytes, e.stream));
-        }
+        int v0 = 0, v1 = 0;
+        const int split = model::token_video_split(lay, &v0, &v1);
+        const int half = split - v0;
+        // Video latents are planar [c][frame][y][x] while layout rows are
+        // patch-major, so the peer's half is merged per element.  With UVA and
+        // peer access enabled the rank-1 buffer is readable from a rank-0 kernel.
+        h3::embed::merge_video_rows(peer_lat.x, s.request.video_t, s.request.video_h, s.request.video_w, half,
+                                       lat.x, e.stream);
+        CUDA_CHECK(cudaStreamSynchronize(e.stream));
+        // render() already staged its (half-stale) latents to the host; refresh
+        // the video part now that the peer's half has been merged in.
+        CUDA_CHECK(cudaMemcpyAsync(e.result.video.data(), lat.x,
+                                   std::size_t(lat.latents.video_floats) * sizeof(float), cudaMemcpyDeviceToHost,
+                                   e.stream));
         CUDA_CHECK(cudaStreamSynchronize(e.stream));
       }
     } else {
       e.result = model::render(e.model, s.request, s.eff_attn, e.stream);
     }
+    dump_latents("x_rank0", e.model, e.stream);
+    if (e.stage2 && e.options.token_split) dump_latents("x_rank1", *e.stage2, e.stream2);
   } else {
     plan::Settings win_attn = s.eff_attn;
     win_attn.reuse_blocks = 0, win_attn.reuse_adaptive = false;
