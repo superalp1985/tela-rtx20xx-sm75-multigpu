@@ -383,18 +383,84 @@ model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc,
   };
 }
 
+std::unique_ptr<lora::RefBranch> open_ref_lora(const Options& options) {
+  if (options.codec_opsd.lora.empty()) return nullptr;
+  check_file(options.codec_opsd.lora, "Ref LoRA");
+  auto ref = lora::RefBranch::open(
+      options.codec_opsd.lora,
+      {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
+      options.codec_opsd.lora_strength);
+  log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", options.codec_opsd.lora.filename().string(),
+                                double(ref->host_bytes()) / (1024.0 * 1024.0)));
+  return ref;
+}
+
 void load_ref_lora(h3_engine& e) {
-  std::unique_ptr<lora::RefBranch> next_ref;
-  if (!e.options.codec_opsd.lora.empty()) {
-    check_file(e.options.codec_opsd.lora, "Ref LoRA");
-    next_ref = lora::RefBranch::open(
-        e.options.codec_opsd.lora,
-        {model::block_count, model::hidden, model::ffn, model::heads, model::head_dim},
-        e.options.codec_opsd.lora_strength);
-    log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", e.options.codec_opsd.lora.filename().string(),
-                                  double(next_ref->host_bytes()) / (1024.0 * 1024.0)));
+  e.model.ref_lora = open_ref_lora(e.options);
+  if (e.stage2) e.stage2->ref_lora = open_ref_lora(e.options);
+}
+
+int stage2_device(const Options& o) {
+  return o.stage_device >= 0 ? o.stage_device : (o.device == 0 ? 1 : 0);
+}
+
+void load_stage2(h3_engine& e, const lora::Stack& stack, const model::W4A4LoadOptions& w4a4_opts) {
+  const int pdev = stage2_device(e.options);
+  if (pdev == e.options.device) throw std::runtime_error("stage-split: stage-device must differ from --device");
+  int count = 0;
+  CUDA_CHECK(cudaGetDeviceCount(&count));
+  if (pdev >= count) throw std::runtime_error("stage-split: peer device " + std::to_string(pdev) + " not present");
+  if (!e.stage2) e.stage2 = std::make_unique<model::Model>();
+  verify_device_select(cudaSetDevice(pdev), pdev, "cudaSetDevice", __FILE__, __LINE__);
+  if (!e.stream2) CUDA_CHECK(cudaStreamCreate(&e.stream2));
+  e.stage2->profile = pick_profile(gpu::read(pdev), e.options);
+  e.stage2->vram_budget = e.options.vram_budget;
+  if (!e.stage2_plan_opened) {
+    e.stage2->plan = plan::open(effective_attention(e.options));
+    e.stage2_plan_opened = true;
   }
-  e.model.ref_lora = std::move(next_ref);
+  e.stage2->cuda_device = pdev;
+  model::W4A4LoadOptions opts2 = w4a4_opts;
+  opts2.on_calibrate = {};
+  model::load(*e.stage2, e.options.checkpoint, stack, e.stream2, opts2);
+  verify_device_select(cudaSetDevice(e.options.device), e.options.device, "cudaSetDevice", __FILE__, __LINE__);
+  if (e.stage2->resident_blocks < model::block_count)
+    throw std::runtime_error("stage-split: peer stage needs full block residency (raise --vram-budget)");
+  if (e.model.resident_blocks < model::block_count)
+    throw std::runtime_error("stage-split: primary stage needs full block residency (raise --vram-budget)");
+  if (e.options.stage_split >= model::block_count)
+    throw std::runtime_error("stage-split: split point must be below " + std::to_string(model::block_count));
+  int can = 0;
+  if (cudaDeviceCanAccessPeer(&can, e.options.device, pdev) != cudaSuccess || can == 0)
+    throw std::runtime_error("stage-split: P2P access unavailable between device " + std::to_string(e.options.device) +
+                             " and " + std::to_string(pdev));
+  cudaSetDevice(e.options.device);
+  cudaDeviceEnablePeerAccess(pdev, 0);
+  cudaSetDevice(pdev);
+  cudaDeviceEnablePeerAccess(e.options.device, 0);
+  cudaSetDevice(e.options.device);
+  // Each event is bound to the device of the stream it is recorded on; only the wait crosses.
+  CUDA_CHECK(cudaEventCreateWithFlags(&e.model.peer_in_ev, cudaEventDisableTiming));
+  verify_device_select(cudaSetDevice(pdev), pdev, "cudaSetDevice", __FILE__, __LINE__);
+  CUDA_CHECK(cudaEventCreateWithFlags(&e.model.peer_out_ev, cudaEventDisableTiming));
+  verify_device_select(cudaSetDevice(e.options.device), e.options.device, "cudaSetDevice", __FILE__, __LINE__);
+  e.model.peer = e.stage2.get();
+  e.model.peer_stream = e.stream2;
+  e.model.split_block = e.options.stage_split;
+  if (e.options.token_split) {
+    delete e.model.token_barrier;
+    e.model.token_barrier = new model::Model::Handshake();
+    e.stage2->token_barrier = e.model.token_barrier;
+    e.model.token_split = true;
+    e.model.token_gather = true;
+    e.model.token_rank = 0;
+    e.stage2->token_split = true;
+    e.stage2->token_gather = false;
+    e.stage2->token_rank = 1;
+  }
+  log("stage_split", std::format("blocks 0..{} on cuda:{} | blocks {}..{} on cuda:{} (P2P)",
+                                 e.options.stage_split - 1, e.options.device, e.options.stage_split,
+                                 model::block_count - 1, pdev));
 }
 
 void load_weights(h3_engine& e) {
@@ -424,6 +490,17 @@ void load_weights(h3_engine& e) {
     w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + e.options.checkpoint.filename().string());
   }
   model::load(e.model, e.options.checkpoint, stack, e.stream, w4a4_opts);
+  if (e.options.stage_split > 0 || e.options.token_split > 0) {
+    load_stage2(e, stack, w4a4_opts);
+  } else if (e.stage2) {
+    e.model.peer = nullptr;
+    e.model.split_block = 0;
+    if (e.stage2_plan_opened) {
+      plan::close(e.stage2->plan);
+      e.stage2_plan_opened = false;
+    }
+    e.stage2.reset();
+  }
   apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
   if (e.model.weights.pdd_steps > 1) {
     log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
@@ -437,8 +514,19 @@ void load_weights(h3_engine& e) {
                  "(vae/minimax_h3_image_vae_fp16.safetensors)");
     }
   }
-  if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(e.model, stack, e.stream);
-  else e.model.branch_heap.reset();
+  if (!loras_with(eff, lora::Apply::branch).empty()) {
+    model::attach_branches(e.model, stack, e.stream);
+    if (e.stage2) {
+      int prev_dev = 0;
+      CUDA_CHECK(cudaGetDevice(&prev_dev));
+      CUDA_CHECK(cudaSetDevice(e.stage2->cuda_device));
+      model::attach_branches(*e.stage2, stack, e.stream2);
+      CUDA_CHECK(cudaSetDevice(prev_dev));
+    }
+  } else {
+    e.model.branch_heap.reset();
+    if (e.stage2) e.stage2->branch_heap.reset();
+  }
   load_ref_lora(e);
   e.cache = make_cache(e);
   e.is_ready = true;
@@ -964,11 +1052,51 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
             : ensure_codecs(e).decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                     s.request.audio_t, s.eff_pack.audio_mode);
     model::prepare(e.model, s.request, s.eff_attn, stage_bytes, e.stream);
+    if (e.stage2) {
+      int prev_dev = 0;
+      CUDA_CHECK(cudaGetDevice(&prev_dev));
+      CUDA_CHECK(cudaSetDevice(e.stage2->cuda_device));
+      model::prepare(*e.stage2, s.request, s.eff_attn, 0, e.stream2);
+      CUDA_CHECK(cudaSetDevice(prev_dev));
+    }
     gpu::sync_setup(e.stream);
     out.restore_ms = since_ms(mark);
     attach_progress(s.request.layout.rows, std::max(1, int(s.request.sigmas.size()) - 1));
     mark = Clock::now();
-    e.result = model::render(e.model, s.request, s.eff_attn, e.stream);
+    if (e.stage2 && e.options.token_split) {
+      auto& peer = *e.stage2;
+      std::thread peer_render([&peer, &s, &e] {
+        cudaSetDevice(peer.cuda_device);
+        (void)model::render(peer, s.request, s.eff_attn, e.stream2);
+      });
+      e.result = model::render(e.model, s.request, s.eff_attn, e.stream);
+      peer_render.join();
+      {
+        const layout::Layout& lay = s.request.active_layout(s.request.sigmas.back());
+        const int rows = lay.rows, half = rows / 2;
+        auto& lat = e.model.buffers;
+        auto& peer_lat = e.stage2->buffers;
+        const auto& er = lay.engine_row;  // layout row -> engine row (a permutation within segments)
+        for (const layout::Segment& seg : lay.segments) {
+          const int width = seg.kind == layout::Kind::video   ? model::video_in
+                            : seg.kind == layout::Kind::audio ? model::audio_in
+                                                              : 0;
+          if (width <= 0) continue;
+          const int base = seg.kind == layout::Kind::audio ? int(lat.latents.video_floats) : 0;
+          int lo = seg.end;  // engine_row is monotone inside a segment: peer owns a single contiguous run
+          for (int r = seg.begin; r < seg.end; ++r)
+            if (er[r] >= half) { lo = r; break; }
+          if (lo >= seg.end) continue;
+          const std::size_t off = std::size_t(base) + std::size_t(lo - seg.begin) * std::size_t(width);
+          const std::size_t bytes = std::size_t(seg.end - lo) * std::size_t(width) * sizeof(float);
+          CUDA_CHECK(cudaMemcpyPeerAsync(lat.x + off, e.model.cuda_device, peer_lat.x + off,
+                                         e.stage2->cuda_device, bytes, e.stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(e.stream));
+      }
+    } else {
+      e.result = model::render(e.model, s.request, s.eff_attn, e.stream);
+    }
   } else {
     plan::Settings win_attn = s.eff_attn;
     win_attn.reuse_blocks = 0, win_attn.reuse_adaptive = false;
@@ -1050,6 +1178,7 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
   require_free_vram(e->options.device);
   verify_device_select(cudaSetDevice(e->options.device), e->options.device, "cudaSetDevice", __FILE__, __LINE__);
   e->gpu_name = short_gpu_name(e->options.device);
+  e->model.cuda_device = e->options.device;
   e->model.profile = pick_profile(gpu::read(e->options.device), e->options);
   CUDA_CHECK(cudaStreamCreate(&e->stream));
   e->model.plan = plan::open(effective_attention(e->options));

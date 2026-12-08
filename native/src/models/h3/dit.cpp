@@ -18,6 +18,8 @@
 #include "plan/cache.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <thread>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -300,16 +302,42 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
 
 void run_full_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                    const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
-                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
+                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac, int row_begin,
+                   int row_end) {
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
   perf::state().qkv_chunk.hit(false, b.qkv_chunk <= 0 ? "rows<=32k" : "bf16", false);
 
-  auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
+  const bool split_rows = model.token_gather && model.peer != nullptr && row_end > row_begin;
+  auto qkv_full = split_rows ? nn::Tensor<__nv_bfloat16>{model.qkv_shared, at.layout->rows, 3 * k_inner}
+                             : ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
   {
     perf::Range nvtx_lin("linear");
-    qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
+    qkv_lin.forward_slice(ac, norm1, h, row_begin, row_end - row_begin, qkv_full.slice(row_begin, row_end - row_begin),
+                          qkv_hooks);
+  }
+  if (model.token_split && row_end > row_begin) {
+    const std::size_t row_elems = std::size_t(3 * k_inner);
+    const int total = at.layout->rows;
+    const int pb0 = row_begin == 0 ? row_end : 0;
+    const int pb1 = row_begin == 0 ? total : row_begin;
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d bar=%p blk=%d\n", model.token_rank, (void*)model.token_barrier, at.block);
+    model.token_barrier->wait();
+    if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d post-barrier1 blk=%d\n", model.token_rank, at.block);
+    if (split_rows && pb1 > pb0 && model.peer_qkv_shared != nullptr) {
+      // Per CUDA docs the peer copy must be issued on a stream of the SOURCE device.
+      CUDA_CHECK(cudaMemcpyPeerAsync(qkv_full.data + std::size_t(pb0) * row_elems, model.cuda_device,
+                                     model.peer_qkv_shared + std::size_t(pb0) * row_elems, model.peer->cuda_device,
+                                     std::size_t(pb1 - pb0) * row_elems * sizeof(__nv_bfloat16), model.peer_stream));
+      CUDA_CHECK(cudaEventRecord(model.peer_out_ev, model.peer_stream));
+      CUDA_CHECK(cudaStreamWaitEvent(stream, model.peer_out_ev, 0));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d pre-barrier2 blk=%d\n", model.token_rank, at.block);
+    model.token_barrier->wait();
+    if (std::getenv("TELA_DEVCHECK")) std::fprintf(stderr, "[tok] rank%d post-barrier2 blk=%d\n", model.token_rank, at.block);
   }
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
@@ -404,9 +432,18 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
 }
 
 void run_dit_blocks_eager(Model& model, const Request& request, int step, const Modulation& mod,
-                          const plan::Settings& attention, bool allow_block_progress, cudaStream_t stream) {
+                          const plan::Settings& attention, int begin, int end, bool allow_block_progress,
+                          cudaStream_t stream) {
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
+  if (std::getenv("TELA_DEVCHECK") != nullptr) {
+    int d = -1;
+    cudaGetDevice(&d);
+    cudaPointerAttributes a{};
+    int hd = -2;
+    if (cudaPointerGetAttributes(&a, b.h) == cudaSuccess) hd = a.device;
+    std::fprintf(stderr, "[blkmodel] model=%p dev=%d h_dev=%d begin=%d end=%d\n", (void*)&model, d, hd, begin, end);
+  }
   const layout::Layout& layout = request.active_layout(request.sigmas[step]);
   const int steps = int(request.sigmas.size()) - 1;
   std::optional<Ring> ring;
@@ -417,7 +454,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
     ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, model.heap.stream_uploader());
     ring->prefetch();
   }
-  for (int block = 0; block < block_count; ++block) {
+  for (int block = begin; block < end; ++block) {
     const plan::Position at{.step = step, .steps = steps, .block = block, .blocks = block_count, .layout = &layout};
     if (block < model.resident_blocks) {
       run_block(model, w.blocks[block], at, mod, attention, b.h, stream);
@@ -449,7 +486,8 @@ void run_dit_blocks(Model& model, const Request& request, int step, const Modula
       model, request, step, int(request.sigmas.size()) - 1, attention, stream,
       [](void* raw, bool allow_block_progress) {
         auto* c = static_cast<EagerCtx*>(raw);
-        run_dit_blocks_eager(*c->model, *c->request, c->step, *c->mod, *c->attention, allow_block_progress, c->stream);
+        run_dit_blocks_eager(*c->model, *c->request, c->step, *c->mod, *c->attention, 0, block_count,
+                             allow_block_progress, c->stream);
       },
       &ctx);
 }
@@ -801,6 +839,13 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
   const gpu::Precision& precision = model.profile.precision;
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
   const int n = rows.active_rows;
+  int row0 = 0, row1 = n;
+  if (model.token_split) {
+    const int half = n / 2;
+    if (half <= 0 || half >= n) throw std::runtime_error("token-split: row count too small");
+    row0 = model.token_rank == 0 ? 0 : half;
+    row1 = model.token_rank == 0 ? half : n;
+  }
   const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
   const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
   const int ref_begin = at.layout->ref_video_begin, ref_end = std::min(at.layout->ref_video_end, n);
@@ -823,8 +868,9 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
                           .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
   nn::AdaNorm norm2{.weight = block.norm2, .eps = eps, .shift = table + 3 * hidden, .scale = table + 4 * hidden,
                     .stride = stride, .ranges = ranges, .count = count, .row_mod = row_mod};
-  const nn::Gate attn_gate = nn::Gate::ranged(h_t, table + 2 * hidden, stride, ranges, count, 0, row_mod);
-  const nn::Gate mlp_gate = nn::Gate::ranged(h_t, table + 5 * hidden, stride, ranges, count, 0, row_mod);
+  const nn::Tensor<__nv_bfloat16> h_gate = (row1 < n) ? h_t.slice(0, row1) : h_t;
+  const nn::Gate attn_gate = nn::Gate::ranged(h_gate, table + 2 * hidden, stride, ranges, count, row0, row_mod);
+  const nn::Gate mlp_gate = nn::Gate::ranged(h_gate, table + 5 * hidden, stride, ranges, count, row0, row_mod);
 
   struct LayoutTap {
     hessian::Capture* capture = nullptr;
@@ -845,10 +891,10 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
                                   .post_needs_input = false};
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
-    if (b.qkv_chunk > 0 && fused_quant)
+    if (b.qkv_chunk > 0 && fused_quant && !model.token_split)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
-      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, row0, row1);
   }
 
   const bool fuse_gate = should_fuse_gate(model.profile);
@@ -862,7 +908,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
   {
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
-    if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
+    if (fuse_gate) out_lin.add_to(oc, attn_t.slice(row0, row1 - row0), attn_gate, out_hooks);
     else out_lin.forward(oc, attn_t, y_t, out_hooks);
   }
 
@@ -1005,7 +1051,39 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   const float sigma = request.sigmas[step];
   const Modulation mod = assign_modulation(request, sigma, diff_threshold_for_step(request, step));
   embed_layout_inputs(w, b, request, sigma, x_in, stream);
-  run_dit_blocks(model, request, step, mod, attention, stream);
+
+  if (model.token_gather && model.peer != nullptr) {
+    Model& peer = *model.peer;
+    model.peer_qkv_shared = peer.qkv_shared;
+    std::thread th([&peer, &request, step, &mod, &attention, s2 = peer.peer_stream, dev = peer.cuda_device] {
+      cudaSetDevice(dev);
+      run_dit_blocks_eager(peer, request, step, mod, attention, 0, block_count, false, s2);
+    });
+    run_dit_blocks_eager(model, request, step, mod, attention, 0, block_count, true, stream);
+    th.join();
+  } else if (model.peer != nullptr && model.split_block > 0 && model.split_block < block_count) {
+    // Stage 1 on this device, stage 2 on the peer device; only h crosses the link.
+    run_dit_blocks_eager(model, request, step, mod, attention, 0, model.split_block, true, stream);
+    Model& peer = *model.peer;
+    const layout::Layout& active = request.active_layout(sigma);
+    const std::size_t h_bytes = std::size_t(active.rows) * hidden * sizeof(__nv_bfloat16);
+    const int dev = model.cuda_device;
+    const int peer_dev = peer.cuda_device;
+    CUDA_CHECK(cudaEventRecord(model.peer_in_ev, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(model.peer_stream, model.peer_in_ev, 0));
+    int prev_dev = dev;
+    CUDA_CHECK(cudaGetDevice(&prev_dev));
+    CUDA_CHECK(cudaSetDevice(peer_dev));
+    CUDA_CHECK(cudaMemcpyPeerAsync(peer.buffers.h, peer_dev, b.h, dev, h_bytes, model.peer_stream));
+    run_dit_blocks_eager(peer, request, step, mod, attention, model.split_block, block_count, false,
+                         model.peer_stream);
+    CUDA_CHECK(cudaEventRecord(model.peer_out_ev, model.peer_stream));
+    CUDA_CHECK(cudaSetDevice(prev_dev));
+    CUDA_CHECK(cudaStreamWaitEvent(stream, model.peer_out_ev, 0));
+    CUDA_CHECK(cudaMemcpyPeerAsync(b.h, dev, peer.buffers.h, peer_dev, h_bytes, stream));
+  } else {
+    run_dit_blocks(model, request, step, mod, attention, stream);
+  }
   capture_head_outputs(w, b, request, step, sigma, mod, x_in, denoised, capture, stream);
 }
 

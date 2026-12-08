@@ -818,6 +818,10 @@ void step_euler(const Request& request, const Latents& latents, int step, const 
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
+  if (model.token_split && model.qkv_shared == nullptr) {
+    const std::size_t rows = std::size_t(std::max(request.layout.rows, request.layout_no_kf.rows));
+    CUDA_CHECK(cudaMalloc(&model.qkv_shared, rows * 3 * heads * head_dim * sizeof(__nv_bfloat16)));
+  }
   const plan::Settings eff_attn = effective_step_attention(request, attention, false);
   Slots slots;
   const PreparedLayout pl = size_dit_buffers(model, request, eff_attn, slots);
@@ -839,6 +843,13 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   b.qkv_cfg_branch = 0;
   upload_request_inputs(model, request, steps, stream);
   detail::init_render_tables(model, request, eff_attn, stream);
+  if (model.peer != nullptr) {
+    Model& peer = *model.peer;
+    peer.buffers.qkv_stats_valid.fill(false);
+    peer.buffers.qkv_cfg_branch = 0;
+    upload_request_inputs(peer, request, steps, model.peer_stream);
+    detail::init_render_tables(peer, request, eff_attn, model.peer_stream);
+  }
   if (has_cfg) prepare_cfg_state(model, request, eff_attn, steps, text_u, b.latents.floats, cfg, stream);
 
   const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;

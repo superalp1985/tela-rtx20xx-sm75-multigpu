@@ -16,6 +16,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <condition_variable>
+#include <mutex>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -207,6 +210,40 @@ struct Model {
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<lora::RefBranch> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
+
+  // Two-device block pipeline (optional): blocks [0, split_block) run here,
+  // blocks [split_block, block_count) run on `peer`. `peer` holds the same model
+  // on another GPU; only the hidden state crosses the link.
+  Model* peer = nullptr;
+  int cuda_device = 0;
+  cudaStream_t peer_stream = nullptr;
+  cudaEvent_t peer_in_ev = nullptr;
+  cudaEvent_t peer_out_ev = nullptr;
+  int split_block = 0;
+  // Token split (sequence parallel): both devices hold all blocks; each owns half the rows.
+  bool token_split = false;
+  bool token_gather = false;  // only the primary rank drives the peer thread and P2P gather
+  int token_rank = 0;
+  struct Handshake {
+    std::mutex m;
+    std::condition_variable cv;
+    int arrived = 0;
+    int phase = 0;
+    void wait() {
+      std::unique_lock<std::mutex> lk(m);
+      const int p = phase;
+      if (++arrived >= 2) {
+        arrived = 0;
+        ++phase;
+        cv.notify_all();
+      } else {
+        cv.wait(lk, [&] { return phase != p; });
+      }
+    }
+  };
+  Handshake* token_barrier = nullptr;  // shared by both ranks in this process
+  __nv_bfloat16* qkv_shared = nullptr;   // persistent full-rows qkv buffer
+  __nv_bfloat16* peer_qkv_shared = nullptr;
 
   Model();
   ~Model();

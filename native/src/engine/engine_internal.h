@@ -15,7 +15,10 @@
 struct h3_engine {
   h3::engine::Options options;
   h3::model::Model model;
+  std::unique_ptr<h3::model::Model> stage2;
+  bool stage2_plan_opened = false;
   cudaStream_t stream = nullptr;
+  cudaStream_t stream2 = nullptr;
   std::unique_ptr<h3::engine::Codecs> codecs;
   h3::engine::Cache cache;
   const h3::engine::GazeSet* active_gazes = nullptr;
@@ -32,6 +35,10 @@ struct h3_engine {
   h3_engine() = default;
   h3_engine(const h3_engine&) = delete;
   ~h3_engine() {
+    if (model.peer_in_ev) cudaEventDestroy(model.peer_in_ev);
+    if (model.peer_out_ev) cudaEventDestroy(model.peer_out_ev);
+    if (stage2 && stage2_plan_opened) h3::plan::close(stage2->plan);
+    if (stream2) cudaStreamDestroy(stream2);
     h3::plan::close(model.plan);
     if (stream) cudaStreamDestroy(stream);
   }

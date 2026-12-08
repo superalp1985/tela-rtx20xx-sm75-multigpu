@@ -24,6 +24,7 @@
 #include <library_types.h>
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
@@ -42,6 +43,9 @@ struct Encoder {
   std::filesystem::path checkpoint_path;
   std::size_t embed_offset_bytes = 0;
   std::size_t embed_vocab_rows = 0;
+  std::size_t embed_row_bytes = 0;
+  std::size_t embed_scale_offset_bytes = 0;
+  bool embed_int8 = false;
   Tokenizer tokenizer;
   Host host;
   std::size_t vram_budget = 0;
@@ -53,9 +57,25 @@ struct Encoder {
       : checkpoint_path(checkpoint), tokenizer(dir, h3_added_tokens()) {
     file.emplace(checkpoint);
     const TensorView& embed_view = file->at("model.embed_tokens.weight");
-    if (embed_view.dtype != Dtype::bf16 || embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)
-      throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16 [*, " + std::to_string(hidden) +
-                               "], got " + std::string(dtype_name(embed_view.dtype)));
+    if (embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)
+      throw std::runtime_error("text encoder: model.embed_tokens.weight must be [*, " + std::to_string(hidden) +
+                               "], got shape mismatch");
+    if (embed_view.dtype == Dtype::bf16) {
+      embed_row_bytes = std::size_t(hidden) * sizeof(__nv_bfloat16);
+    } else if (embed_view.dtype == Dtype::i8) {
+      const TensorView& scale = file->at("model.embed_tokens.weight_scale");
+      if (scale.dtype != Dtype::f32 || scale.shape.size() != 2 || scale.shape[0] != embed_view.shape[0] ||
+          scale.shape[1] != 1)
+        throw std::runtime_error("text encoder: model.embed_tokens.weight_scale must be F32 [rows, 1]");
+      const auto soff = file->mapped().offset_of(scale.data, scale.bytes);
+      if (!soff) throw std::runtime_error("text encoder: embed_tokens weight_scale not backed by checkpoint file");
+      embed_scale_offset_bytes = *soff;
+      embed_int8 = true;
+      embed_row_bytes = std::size_t(hidden);
+    } else {
+      throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16 or I8 [*, " +
+                               std::to_string(hidden) + "], got " + std::string(dtype_name(embed_view.dtype)));
+    }
     const auto off = file->mapped().offset_of(embed_view.data, embed_view.bytes);
     if (!off) throw std::runtime_error("text encoder: model.embed_tokens.weight not backed by checkpoint file");
     embed_offset_bytes = *off;
@@ -400,9 +420,12 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
 
 class EmbedReader {
  public:
-  explicit EmbedReader(const Encoder& e) : vocab_rows_(e.embed_vocab_rows), base_offset_bytes_(e.embed_offset_bytes) {
+  explicit EmbedReader(const Encoder& e)
+      : vocab_rows_(e.embed_vocab_rows), base_offset_bytes_(e.embed_offset_bytes), row_bytes_(e.embed_row_bytes),
+        int8_(e.embed_int8), scale_base_offset_bytes_(e.embed_scale_offset_bytes) {
     if (e.file) {
       mapped_ = e.file->at("model.embed_tokens.weight").data;
+      if (int8_) scale_mapped_ = e.file->at("model.embed_tokens.weight_scale").data;
     } else {
       stream_.open(e.checkpoint_path, std::ios::binary);
       if (!stream_) throw std::runtime_error("text encoder: cannot open " + e.checkpoint_path.string());
@@ -414,22 +437,43 @@ class EmbedReader {
       throw std::out_of_range("text encoder: token id out of embed_tokens range");
     const std::size_t at = dst.size();
     dst.resize(at + hidden);
-    if (mapped_) {
-      std::memcpy(dst.data() + at, mapped_ + static_cast<std::size_t>(token_id) * k_row_bytes, k_row_bytes);
+    const auto row = static_cast<std::uint64_t>(token_id);
+    if (!int8_) {
+      if (mapped_) {
+        std::memcpy(dst.data() + at, mapped_ + row * row_bytes_, row_bytes_);
+        return;
+      }
+      read_stream(base_offset_bytes_ + row * row_bytes_, dst.data() + at, row_bytes_);
       return;
     }
-    const std::uint64_t pos =
-        static_cast<std::uint64_t>(base_offset_bytes_) + static_cast<std::uint64_t>(token_id) * k_row_bytes;
-    stream_.seekg(static_cast<std::streamoff>(pos));
-    stream_.read(reinterpret_cast<char*>(dst.data() + at), static_cast<std::streamsize>(k_row_bytes));
-    if (!stream_) throw std::runtime_error("text encoder: failed reading embed_tokens row");
+    std::array<std::int8_t, hidden> q{};
+    const std::byte* qsrc = nullptr;
+    if (mapped_) qsrc = mapped_ + row * row_bytes_;
+    else read_stream(base_offset_bytes_ + row * row_bytes_, q.data(), row_bytes_);
+    if (qsrc) std::memcpy(q.data(), qsrc, row_bytes_);
+    float scale = 1.f;
+    const std::byte* ssrc = nullptr;
+    if (scale_mapped_) ssrc = scale_mapped_ + row * sizeof(float);
+    else read_stream(scale_base_offset_bytes_ + row * sizeof(float), &scale, sizeof(float));
+    if (ssrc) std::memcpy(&scale, ssrc, sizeof(float));
+    for (int i = 0; i < hidden; ++i) dst[at + i] = __float2bfloat16(float(q[i]) * scale);
   }
 
  private:
+  void read_stream(std::uint64_t pos, void* dst, std::size_t n) {
+    stream_.seekg(static_cast<std::streamoff>(pos));
+    stream_.read(static_cast<char*>(dst), static_cast<std::streamsize>(n));
+    if (!stream_) throw std::runtime_error("text encoder: failed reading embed_tokens row");
+  }
+
   const std::byte* mapped_ = nullptr;
+  const std::byte* scale_mapped_ = nullptr;
   std::ifstream stream_;
   std::size_t vocab_rows_ = 0;
   std::size_t base_offset_bytes_ = 0;
+  std::size_t row_bytes_ = 0;
+  bool int8_ = false;
+  std::size_t scale_base_offset_bytes_ = 0;
 };
 
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,

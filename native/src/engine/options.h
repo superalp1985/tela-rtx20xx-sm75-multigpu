@@ -38,6 +38,9 @@ struct Options {
   std::vector<lora::File> loras;
   std::vector<refmod::Spec> refmods;
   int device = 0;
+  int stage_split = 0;
+  int token_split = 0;
+  int stage_device = -1;
   bool is_cache = true;
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;

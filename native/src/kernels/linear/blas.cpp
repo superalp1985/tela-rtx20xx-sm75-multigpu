@@ -1,5 +1,11 @@
 #include "kernels/linear/blas.h"
 
+#include <cstdlib>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
 #include "core/check.h"
 
 #include <cuda_fp16.h>
@@ -137,8 +143,16 @@ cublasLtHandle_t lt_handle() {
       if (value) cublasLtDestroy(value);
     }
   };
-  static const Handle shared;
-  return shared.value;
+  // cuBLASLt handles are bound to the CUDA device current at creation time; stage-split runs
+  // blocks on more than one device, so keep one handle per device.
+  int dev = 0;
+  cudaGetDevice(&dev);
+  static std::mutex mu;
+  static std::unordered_map<int, std::unique_ptr<Handle>> per_device;
+  std::lock_guard<std::mutex> lock(mu);
+  auto& slot = per_device[dev];
+  if (!slot) slot = std::make_unique<Handle>();
+  return slot->value;
 }
 
 bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d, std::size_t ws_bytes,
@@ -222,6 +236,16 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
+  if (std::getenv("TELA_DEVCHECK") != nullptr) {
+    auto devof = [](const void* p) {
+      if (p == nullptr) return -1;
+      cudaPointerAttributes a{};
+      if (cudaPointerGetAttributes(&a, p) != cudaSuccess) return -2;
+      return a.device;
+    };
+    std::fprintf(stderr, "[devcheck] cur=%d w=%d x=%d y=%d ws=%d stream=%p m=%d n=%d k=%d\n", device,
+                 devof(g.w), devof(g.x), devof(g.y), devof(g.workspace), (void*)stream, g.m, g.n, g.k);
+  }
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
   const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_x, g.stride_y, int(g.ab_type),
                     int(g.cd_type), int(g.compute), g.min_align, ws_bytes, g.trans_w, g.trans_x, g.bias != nullptr,

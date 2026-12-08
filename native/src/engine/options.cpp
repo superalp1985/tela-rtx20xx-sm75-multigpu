@@ -310,6 +310,15 @@ bool apply_memory_option(Options& options, std::string_view key, std::string_vie
   if (key == "device") {
     options.device = number<int>(key, value, value);
     if (options.device < 0) fail(key, value, "must be 0 or more");
+  } else if (key == "stage-split") {
+    options.stage_split = parse_nonneg_int(key, value);
+    if (options.stage_split > 0 && options.stage_split < 2)
+      fail(key, value, "must be 0 (off) or at least 2 blocks");
+  } else if (key == "token-split") {
+    options.token_split = parse_nonneg_int(key, value);
+  } else if (key == "stage-device") {
+    options.stage_device = number<int>(key, value, value);
+    if (options.stage_device < 0) fail(key, value, "must be 0 or more");
   } else if (key == "encode-cache") {
     options.is_cache = parse_toggle(key, value, false);
   } else if (key == "preload-codecs") {
