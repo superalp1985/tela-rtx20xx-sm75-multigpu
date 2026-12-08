@@ -495,9 +495,10 @@ void load_stage2(h3_engine& e, const lora::Stack& stack, const model::W4A4LoadOp
       CUDA_CHECK(cudaEventCreateWithFlags(&e.stage2->peer_out_ev, cudaEventDisableTiming));
     e.stage2->peer_stream = e.stream_xfer0;
   }
-  log("stage_split", std::format("blocks 0..{} on cuda:{} | blocks {}..{} on cuda:{} (P2P)",
-                                 e.options.stage_split - 1, e.options.device, e.options.stage_split,
-                                 model::block_count - 1, pdev));
+  if (e.options.stage_split > 0)
+    log("stage_split", std::format("blocks 0..{} on cuda:{} | blocks {}..{} on cuda:{} (P2P)",
+                                   e.options.stage_split - 1, e.options.device, e.options.stage_split,
+                                   model::block_count - 1, pdev));
 }
 
 void load_weights(h3_engine& e) {
