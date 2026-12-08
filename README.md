@@ -23,6 +23,109 @@
 
 ---
 
+## Multi-GPU fork (this branch): dual-GPU on NVLink + the mapping layer
+
+This branch adds **two-GPU inference** to the sm_75 port and — more importantly —
+the **row-mapping layer** that makes any sequence-parallel split of MiniMax-H3
+correct. Measured on 2× RTX 2080 Ti 22 GB, NVLink NV2 (47 GB/s):
+
+| case | single GPU | dual GPU | speed-up | output |
+| --- | ---: | ---: | ---: | --- |
+| 864×480 / 124 frames / 4 steps | 74.4 s | **50.0 s** | **1.49×** (DiT 1.62×) | bit-identical (PSNR ∞) |
+| 1344×768 / 124 frames / 12 steps | 573.7 s | **389.8 s** | **1.47×** | visually identical |
+| 320×192 / 22 frames / 2 steps | 2.39 s | 2.60 s | 0.92× | bit-identical |
+
+Two modes, both behind flags, single-GPU path untouched:
+
+```bash
+# token split (sequence parallel): both GPUs hold all 50 blocks, rows are halved,
+# QKV halves are exchanged over NVLink every block
+tela render ... --token-split 1 --stage-device 1
+
+# block split: blocks 0..N-1 on GPU0, N..49 on GPU1. Only helps when the weights
+# do not fit on one card; it cannot speed anything up (steps are serial).
+tela render ... --stage-split 25 --stage-device 1
+
+# force the non-chunked QKV path so chunked and non-chunked runs are comparable
+tela render ... --qkv-chunk 0
+```
+
+### The mapping layer is the valuable part
+
+MiniMax-H3 has three different index spaces that do not agree with each other,
+and every multi-GPU / tiling / caching change runs into them:
+
+| space | what it is |
+| --- | --- |
+| **layout rows** | the model's sequence: text, cond, ref, audio and video segments concatenated, video rows are `(t, py, px)` patch-major |
+| **engine rows** | the DiT's internal order — `layout::Layout::engine_row` is a **permutation** that regroups rows per segment |
+| **latent floats** | the VAE's planar `[c][t][h][w]` buffer — a video row is *not* a contiguous 96-float stride |
+
+New code that handles this:
+
+- `native/src/models/h3/dit.cpp` — `token_video_split()` / `make_split_plan()`:
+  splits **only the video segment**, keeps text/cond/audio replicated on both
+  ranks, and aligns the split point to a **128-row tile** (the W4A8 GEMM M tile;
+  misaligned splits leak 1-ulp differences that int8 activation quantisation
+  amplifies into a 22 dB PSNR disaster).
+- `native/src/models/h3/kernels/dit_embed.cu` — `merge_video_rows()`: gathers the
+  peer's half back by walking patch rows and writing **planar** latent floats,
+  instead of a naive `memcpy` that silently reads the wrong pixels.
+- `native/src/engine/engine.cpp` — maps `layout.engine_row` back to segments when
+  copying the peer's latents, and re-uploads the result before VAE decode.
+
+Everything else (QKV exchange, handshakes, per-device cuBLASLt handles) is
+mechanical once the mapping is right. `docs/MULTIGPU.md` has the design notes and
+the four engine bugs this exposed.
+
+### Licensing
+
+Upstream tela and the sm_75 port keep their original licenses
+(`LICENSE`, Sfumato Source-Available Community License v1.0 — free for personal
+and academic use, commercial use needs a license from francesco@sfumato.ai).
+The multi-GPU additions listed in [`LICENSE-MIT`](LICENSE-MIT) are MIT.
+
+---
+
+## Deploying tela on RTX 30 / 40 / 50 series
+
+You do **not** need this fork on Ampere or newer — upstream
+[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) builds for
+`sm_80 / sm_86 / sm_89 / sm_120` directly. The rules are:
+
+1. **Pick the weights by architecture**, not by taste:
+
+   | GPU | arch | weights | `--quant` |
+   | --- | --- | --- | --- |
+   | RTX 30xx (3060–3090) | Ampere `sm_86` | INT4 / INT8 ConvRot | `dit=w4a8` or `dit=int8` — no FP8 on Ampere |
+   | RTX 40xx (4060–4090) | Ada `sm_89` | pruned FP8 or INT4 | FP8/INT4 path — NVFP4 is Blackwell-only |
+   | RTX 50xx (5060–5090) | Blackwell `sm_120` | NVFP4 | `dit=nvfp4` |
+   | RTX 20xx (2060–2080 Ti) | Turing `sm_75` | INT4 + INT8 activations | `dit=w4a8` (this fork) |
+
+2. **VRAM decides residency**, everything else is streaming: 24 GB keeps all
+   50 blocks resident (≈13.8 GB); 12–16 GB streams part of them; 8 GB still runs
+   (`--vram-budget`).
+
+3. **The text encoder is the hidden cost**: 27 GB int8 → first run packs it into a
+   14.9 GB `w4g32` cache (`--quant text=int4`), later runs hit the disk cache in
+   ~1 s and a prompt cache in ~1 ms.
+
+4. **LoRA must be `:branch`** on a pre-quantised W4A4 checkpoint (`:fold` is refused).
+
+```bash
+# 30/40/50 series, single GPU, 5 s 720p clip
+tela render --checkpoint minimax-h3-fl2va-int4.safetensors \
+  --quant dit=w4a8 --quant text=int4 --quant vae-video-dec=int8 \
+  --lora <lora>.safetensors:1.0:branch --audio generate \
+  --size 1344x768 --frames 124 --steps 12 --spark on \
+  --prompt @prompt.txt -o out.mp4
+```
+
+Two 30/40/50-series cards can use the same `--token-split` path (NVLink or
+PCIe); only the sm_75 kernel port is Turing-specific.
+
+---
+
 ## Why This Port Exists
 
 Upstream [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) is the fastest bare-metal C++/CUDA inference engine for MiniMax-H3, but official builds target **RTX 30 / 40 / 50 series (`sm_80 / sm_86 / sm_89 / sm_120`)** and rely on Ampere+ hardware instructions (`mma.sync...bf16`, `cp.async`). **RTX 20-series (Turing `sm_75`) GPUs cannot compile or run upstream out of the box.**
